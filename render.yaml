@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: leaflens-ai-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: LEAFLENS_MODEL_DIR
+        value: /app/models
+      - key: LEAFLENS_BINARY_MODEL_PATH
+        value: /app/models/v3_binary_20261209.pth
+      - key: LEAFLENS_BINARY_MODE
+        value: "true"
+      - key: LEAFLENS_ENERGY_OOD_THRESHOLD
+        value: "-0.70"
+      - key: LEAFLENS_MAX_CANOPY_COMPONENTS
+        value: "35"
+      - key: LEAFLENS_SERVE_FRONTEND
+        value: "false"
