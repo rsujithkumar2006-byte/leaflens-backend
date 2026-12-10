@@ -274,12 +274,41 @@ class PlantClassifierService:
 
         if isinstance(image_input, bytes):
             img_bytes = image_input
+            quality_result = quality_validator.validate(img_bytes)
         elif isinstance(image_input, Image.Image):
+            quality_result = quality_validator.validate_image(image_input)
             buf = io.BytesIO()
             image_input.convert("RGB").save(buf, format="JPEG", quality=95)
             img_bytes = buf.getvalue()
         else:
             raise TypeError(f"Unsupported image input type: {type(image_input)}")
+
+        if not quality_result.passes_quality_gate:
+            return {
+                "model_status": "active",
+                "prediction_available": True,
+                "model_version": "gemini-1.5-flash",
+                "prediction": None,
+                "predicted_class": None,
+                "plant_species": "Unverified Specimen",
+                "diagnosis": "Unverified",
+                "is_healthy": None,
+                "confidence": 0.0,
+                "confidence_pct": "0.00%",
+                "calibrated_confidence": 0.0,
+                "confidence_margin": 0.0,
+                "confidence_tier": "low",
+                "outcome": "POOR_IMAGE_QUALITY",
+                "safety_verdict": "REJECTED",
+                "user_message": quality_result.user_message or "Image quality is insufficient. Please take a clearer photo with good lighting.",
+                "quality_assessment": quality_result.model_dump(),
+                "top_predictions": [],
+                "top_alternatives": [],
+                "inference_device": "gemini-api",
+                "disclaimer": "Powered by Gemini 1.5 Flash botanical vision.",
+                "severity_assessment": None,
+                "segmentation_available": False,
+            }
 
         g_res = diagnose_leaf_or_fruit(img_bytes, language=language)
         status_str = g_res["status"]
@@ -351,6 +380,8 @@ class PlantClassifierService:
             "outcome": "HIGH_CONFIDENCE",
             "safety_verdict": "ACCEPTED",
             "user_message": f"{crop}: {disease}",
+            "warning": quality_result.warning,
+            "quality_assessment": quality_result.model_dump(),
             "top_predictions": [top_item],
             "top_alternatives": [],
             "inference_device": "gemini-api",
@@ -436,8 +467,9 @@ class PlantClassifierService:
                     "confidence_pct": f"{prob * 100:.2f}%",
                 })
 
-            # Canopy multi-component check (reject wide multi-leaf canopies > MAX_CANOPY_COMPONENTS)
-            canopy_components = self._count_canopy_components(image_input)
+            # Canopy multi-component check (reject wide multi-leaf canopies > MAX_CANOPY_COMPONENTS unless Gemini is active)
+            from app.services.gemini_service import is_gemini_configured
+            canopy_components = 0 if is_gemini_configured() else self._count_canopy_components(image_input)
 
             # Zero-Guessing Gating Logic
             if quality_result.rejection_outcome == "POOR_IMAGE_QUALITY":
@@ -490,6 +522,7 @@ class PlantClassifierService:
                 "outcome": outcome,
                 "safety_verdict": safety_verdict,
                 "user_message": user_message,
+                "warning": quality_result.warning if safety_verdict == "ACCEPTED" else None,
                 "quality_assessment": quality_result.model_dump(),
                 "ood_assessment": {
                     "is_ood": quality_result.is_ood or energy_score > self._energy_threshold or canopy_components > settings.MAX_CANOPY_COMPONENTS,

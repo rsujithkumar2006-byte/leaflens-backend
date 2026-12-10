@@ -7,6 +7,7 @@ import sys
 import os
 from typing import Dict, Any, List, Optional
 from pydantic import BaseModel
+from app.core.config import settings
 
 # Ensure ML & scientific packages are accessible if not in local backend venv
 CANDIDATE_SITE_PACKAGES = [
@@ -36,6 +37,7 @@ class QualityValidationResult(BaseModel):
     is_ood: bool = False
     rejection_outcome: Optional[str] = None  # POOR_IMAGE_QUALITY, UNKNOWN_OBJECT, or None
     user_message: Optional[str] = None
+    warning: Optional[str] = None
     
     # Detailed diagnostic metrics
     width: int = 0
@@ -63,10 +65,10 @@ class ImageQualityValidator:
         self,
         min_dimension: int = 64,
         max_aspect_ratio: float = 5.0,
-        blur_threshold: float = 30.0,
-        min_luminance: float = 28.0,
-        max_luminance: float = 228.0,
-        min_contrast: float = 14.0,
+        blur_threshold: float = settings.QUALITY_BLUR_THRESHOLD,
+        min_luminance: float = settings.QUALITY_MIN_LUMINANCE,
+        max_luminance: float = settings.QUALITY_MAX_LUMINANCE,
+        min_contrast: float = settings.QUALITY_MIN_CONTRAST,
         min_vegetation_fraction: float = 0.03,
         min_component_fraction: float = 0.085,
         min_total_vegetation: float = 0.10,
@@ -157,6 +159,8 @@ class ImageQualityValidator:
         if blur_var < self.blur_threshold:
             result.passes_quality_gate = False
             result.issues.append(f"Image is excessively blurry (Laplacian variance {blur_var:.1f} < {self.blur_threshold})")
+        elif blur_var < settings.QUALITY_BLUR_WARNING_THRESHOLD:
+            result.warning = "Image is slightly blurry, but we analyzed it anyway."
 
         # Evaluate exposure
         if mean_lum < self.min_luminance:
@@ -241,28 +245,32 @@ class ImageQualityValidator:
             extent = 1.0
             comp_w, comp_h = sw, sh
 
-        # Biological OOD triggers:
-        # 1. Monochromatic / grayscale scan / document
-        if color_sat_fraction < 0.08:
-            result.is_ood = True
-            result.issues.append(f"Achromatic document or grayscale scan (Saturation fraction {color_sat_fraction:.2%})")
+        # Biological OOD triggers (bypassed when Gemini Vision is configured so Gemini sees the full image):
+        from app.services.gemini_service import is_gemini_configured
+        gemini_active = is_gemini_configured()
 
-        # 2. Pure non-botanical (zero plant pixels)
-        elif plant_hue_fraction < 0.02 and veg_fraction < self.min_vegetation_fraction:
-            result.is_ood = True
-            result.issues.append(f"Non-botanical chromaticity profile (Vegetation fraction {veg_fraction:.2%})")
+        if not gemini_active:
+            # 1. Monochromatic / grayscale scan / document
+            if color_sat_fraction < 0.08:
+                result.is_ood = True
+                result.issues.append(f"Achromatic document or grayscale scan (Saturation fraction {color_sat_fraction:.2%})")
 
-        # 3. Dispersed clutter / wood mulch / soil (no contiguous specimen)
-        elif ndi is not None and (max_comp_frac < self.min_component_fraction or total_plant_frac < self.min_total_vegetation):
-            result.is_ood = True
-            result.issues.append(
-                f"Dispersed non-plant clutter or distant background (Primary contour {max_comp_frac:.1%}, Total {total_plant_frac:.1%})"
-            )
+            # 2. Pure non-botanical (zero plant pixels)
+            elif plant_hue_fraction < 0.02 and veg_fraction < self.min_vegetation_fraction:
+                result.is_ood = True
+                result.issues.append(f"Non-botanical chromaticity profile (Vegetation fraction {veg_fraction:.2%})")
 
-        # 4. Porous scattered web spanning full frame (e.g. wood mulch shavings)
-        elif ndi is not None and (comp_w > sw * 0.80 and comp_h > sh * 0.80) and extent < 0.22:
-            result.is_ood = True
-            result.issues.append(f"Porous background web detected without contiguous leaf (Extent {extent:.2f})")
+            # 3. Dispersed clutter / wood mulch / soil (no contiguous specimen)
+            elif ndi is not None and (max_comp_frac < self.min_component_fraction or total_plant_frac < self.min_total_vegetation):
+                result.is_ood = True
+                result.issues.append(
+                    f"Dispersed non-plant clutter or distant background (Primary contour {max_comp_frac:.1%}, Total {total_plant_frac:.1%})"
+                )
+
+            # 4. Porous scattered web spanning full frame (e.g. wood mulch shavings)
+            elif ndi is not None and (comp_w > sw * 0.80 and comp_h > sh * 0.80) and extent < 0.22:
+                result.is_ood = True
+                result.issues.append(f"Porous background web detected without contiguous leaf (Extent {extent:.2f})")
 
         # Prioritize outcomes: Poor quality takes precedence over OOD
         if not result.passes_quality_gate:

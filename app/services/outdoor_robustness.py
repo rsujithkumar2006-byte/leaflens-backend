@@ -131,7 +131,8 @@ class LeafROIDetector:
                 message="No botanical plant foliage detected in image."
             ), None
 
-        if num_features > self.max_canopy_components:
+        from app.services.gemini_service import is_gemini_configured
+        if not is_gemini_configured() and num_features > self.max_canopy_components:
             return LeafROIResult(
                 leaf_detected=False,
                 leaf_area_fraction=round(float(np.sum(cleaned)) / small_area, 4),
