@@ -92,12 +92,15 @@ class PlantClassifierService:
     ):
         if checkpoint_path is not None:
             self.checkpoint_path = checkpoint_path
+            self._custom_checkpoint = True
             self._is_binary = False
         elif settings.BINARY_MODE and settings.BINARY_MODEL_PATH.exists():
             self.checkpoint_path = settings.BINARY_MODEL_PATH
+            self._custom_checkpoint = False
             self._is_binary = True
         else:
             self.checkpoint_path = DEFAULT_CHECKPOINT_PATH
+            self._custom_checkpoint = False
             self._is_binary = False
 
         self.class_mapping_path = class_mapping_path or DEFAULT_CLASS_MAPPING_PATH
@@ -264,12 +267,111 @@ class PlantClassifierService:
         display_disease = "Healthy Foliage (No Pathogen Detected)" if is_healthy else disease
         return species, display_disease, is_healthy
 
-    def predict(self, image_input: Any, top_k: int = 5) -> Dict[str, Any]:
+    def _predict_with_gemini(self, image_input: Any, language: str = "en") -> Dict[str, Any]:
+        """Executes primary inference using Gemini 1.5 Flash and maps to LeafLens response schema."""
+        from PIL import Image
+        from app.services.gemini_service import diagnose_leaf_or_fruit
+
+        if isinstance(image_input, bytes):
+            img_bytes = image_input
+        elif isinstance(image_input, Image.Image):
+            buf = io.BytesIO()
+            image_input.convert("RGB").save(buf, format="JPEG", quality=95)
+            img_bytes = buf.getvalue()
+        else:
+            raise TypeError(f"Unsupported image input type: {type(image_input)}")
+
+        g_res = diagnose_leaf_or_fruit(img_bytes, language=language)
+        status_str = g_res["status"]
+        crop = g_res["crop"]
+        disease = g_res["disease"]
+        conf_pct_num = g_res["confidence"]
+        conf_norm = round(conf_pct_num / 100.0, 4)
+        actions = g_res["actions"]
+
+        if status_str == "NOT_A_PLANT":
+            return {
+                "model_status": "active",
+                "prediction_available": True,
+                "model_version": "gemini-1.5-flash",
+                "prediction": None,
+                "crop": crop,
+                "disease": disease,
+                "advice": actions,
+                "actions": actions,
+                "predicted_class": "NOT_A_PLANT",
+                "plant_species": crop,
+                "diagnosis": "Not a Plant",
+                "is_healthy": False,
+                "confidence": conf_norm,
+                "confidence_pct": f"{conf_pct_num:.0f}%",
+                "calibrated_confidence": conf_norm,
+                "confidence_margin": 1.0,
+                "confidence_tier": "low",
+                "outcome": "NOT_A_PLANT",
+                "safety_verdict": "REJECTED",
+                "user_message": "Please upload a plant, fruit, or vegetable.",
+                "top_predictions": [],
+                "top_alternatives": [],
+                "inference_device": "gemini-api",
+                "disclaimer": "Powered by Gemini 1.5 Flash botanical vision.",
+                "severity_assessment": None,
+                "segmentation_available": False,
+            }
+
+        is_healthy = status_str == "HEALTHY"
+        prediction_label = "HEALTHY" if is_healthy else "SICK"
+        top_item = {
+            "rank": 1,
+            "class_name": f"{crop}___{disease}",
+            "species": crop,
+            "condition": disease,
+            "is_healthy": is_healthy,
+            "confidence": conf_norm,
+            "confidence_pct": f"{conf_pct_num:.0f}%",
+        }
+        return {
+            "model_status": "active",
+            "prediction_available": True,
+            "model_version": "gemini-1.5-flash",
+            "prediction": prediction_label,
+            "crop": crop,
+            "disease": disease,
+            "advice": actions,
+            "actions": actions,
+            "predicted_class": prediction_label,
+            "plant_species": crop,
+            "diagnosis": disease,
+            "is_healthy": is_healthy,
+            "confidence": conf_norm,
+            "confidence_pct": f"{conf_pct_num:.0f}%",
+            "calibrated_confidence": conf_norm,
+            "confidence_margin": 1.0,
+            "confidence_tier": "high" if conf_norm >= 0.70 else "moderate",
+            "outcome": "HIGH_CONFIDENCE",
+            "safety_verdict": "ACCEPTED",
+            "user_message": f"{crop}: {disease}",
+            "top_predictions": [top_item],
+            "top_alternatives": [],
+            "inference_device": "gemini-api",
+            "disclaimer": "Powered by Gemini 1.5 Flash botanical vision.",
+            "severity_assessment": None,
+            "segmentation_available": False,
+        }
+
+    def predict(self, image_input: Any, top_k: int = 5, language: str = "en") -> Dict[str, Any]:
         """
-        Executes CPU inference on leaf image bytes or in-memory PIL.Image with strict Zero-Guessing safety gating.
-        Evaluates input quality, biological OOD, calibrated confidence (T=1.4965),
-        and prediction margin.
+        Runs primary Gemini Vision inference if GEMINI_API_KEY is configured,
+        falling back to the local PyTorch MobileNetV3-Small pipeline otherwise.
         """
+        if not self._custom_checkpoint:
+            try:
+                from app.services.gemini_service import is_gemini_configured
+                if is_gemini_configured():
+                    return self._predict_with_gemini(image_input, language=language)
+            except Exception as gem_exc:
+                logger.warning(f"Gemini inference failed; falling back to PyTorch model: {gem_exc}")
+
         if not self.is_checkpoint_available():
             return {
                 "model_status": "awaiting_trained_checkpoint",

@@ -4,7 +4,12 @@ LeafLens AI - Core Application Settings and Configuration
 import os
 from pathlib import Path
 from typing import List
+from dotenv import load_dotenv
 from pydantic import BaseModel
+
+_ENV_PATH = Path(__file__).resolve().parent.parent.parent / ".env"
+if _ENV_PATH.exists():
+    load_dotenv(dotenv_path=_ENV_PATH, override=False)
 
 
 class Settings(BaseModel):
@@ -39,6 +44,7 @@ class Settings(BaseModel):
     BINARY_MODE: bool = os.getenv("LEAFLENS_BINARY_MODE", "true").lower() in ("1", "true", "yes")
     ENERGY_OOD_THRESHOLD: float = float(os.getenv("LEAFLENS_ENERGY_OOD_THRESHOLD", "-0.70"))
     MAX_CANOPY_COMPONENTS: int = int(os.getenv("LEAFLENS_MAX_CANOPY_COMPONENTS", "35"))
+    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     CLASS_MAPPING_PATH: Path = Path(os.getenv("LEAFLENS_CLASS_MAPPING_PATH", r"D:\LeafLens-AI\models\class_to_idx.json"))
     MODEL_CONFIG_PATH: Path = Path(os.getenv("LEAFLENS_MODEL_CONFIG_PATH", r"D:\LeafLens-AI\models\model_config.json"))
 

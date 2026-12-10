@@ -10,7 +10,7 @@ import hashlib
 import os
 import re
 from typing import List, Optional
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel
 from app.core.config import settings
 from app.services.classifier import classifier_service
@@ -128,7 +128,10 @@ async def upload_image(file: UploadFile = File(...)):
 
 
 @router.post("/analyze", summary="Run Full AI Disease Analysis on Leaf Image")
-async def analyze_image(file: UploadFile = File(...)):
+async def analyze_image(
+    file: UploadFile = File(...),
+    language: str = Form(default="en"),
+):
     """
     Validates leaf photograph and executes MobileNetV3-Small neural classification.
     If checkpoint is absent, returns structured 'awaiting_trained_checkpoint' status.
@@ -172,7 +175,7 @@ async def analyze_image(file: UploadFile = File(...)):
 
     # 4. Execute inference service
     try:
-        prediction_result = classifier_service.predict(contents, top_k=5)
+        prediction_result = classifier_service.predict(contents, top_k=5, language=language)
     except ValueError as ve:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
