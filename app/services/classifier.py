@@ -9,6 +9,7 @@ Adheres strictly to:
   - Safe error handling for corrupted inputs or checkpoints.
   - Transparent disclosures: categorical classification only, no fabricated segmentation.
 """
+import importlib.util
 import io
 import json
 import logging
@@ -21,6 +22,10 @@ from app.core.config import settings
 from app.services.quality_validator import quality_validator
 
 logger = logging.getLogger("LeafLensClassifier")
+
+
+class ServiceUnavailableError(RuntimeError):
+    """Raised when primary inference is busy and local PyTorch fallback is unavailable."""
 
 # Empirically fitted on validation split (N=8,146 for 38-class; T=1.0 for 2-class binary)
 DEFAULT_CALIBRATION_TEMPERATURE = 1.4965
@@ -401,7 +406,11 @@ class PlantClassifierService:
                 if is_gemini_configured():
                     return self._predict_with_gemini(image_input, language=language)
             except Exception as gem_exc:
-                logger.warning(f"Gemini inference failed; falling back to PyTorch model: {gem_exc}")
+                logger.warning(f"Gemini inference failed; checking PyTorch fallback: {gem_exc}")
+                if importlib.util.find_spec("torch") is None:
+                    raise ServiceUnavailableError(
+                        "AI service is temporarily busy (Gemini limit). Please try again in a few seconds."
+                    ) from gem_exc
 
         if not self.is_checkpoint_available():
             return {

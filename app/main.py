@@ -22,7 +22,12 @@ async def lifespan(app: FastAPI):
     Loads the trained MobileNetV3-Small model once at startup into CPU memory.
     """
     logger.info("LeafLens AI application starting up...")
-    if classifier_service.is_checkpoint_available():
+    import importlib.util
+    from app.services.gemini_service import is_gemini_configured
+
+    if is_gemini_configured() or importlib.util.find_spec("torch") is None:
+        logger.info("Skipping eager PyTorch checkpoint load (Gemini active or torch not installed).")
+    elif classifier_service.is_checkpoint_available():
         try:
             classifier_service.load_model()
             logger.info("✓ Trained MobileNetV3-Small model loaded once at startup.")

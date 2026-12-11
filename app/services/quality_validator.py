@@ -111,6 +111,10 @@ class ImageQualityValidator:
             result = QualityValidationResult()
 
         w, h = rgb_im.size
+        if max(w, h) > 1024:
+            rgb_im = rgb_im.copy()
+            rgb_im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+            w, h = rgb_im.size
         result.width = w
         result.height = h
         result.channels = 3

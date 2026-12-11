@@ -13,7 +13,7 @@ from typing import List, Optional
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel
 from app.core.config import settings
-from app.services.classifier import classifier_service
+from app.services.classifier import classifier_service, ServiceUnavailableError
 from app.schemas.unified_scan import DetectorInfo, FruitAnalysisReport, LeafAnalysisReport, OverallScanSummary
 
 router = APIRouter()
@@ -176,6 +176,11 @@ async def analyze_image(
     # 4. Execute inference service
     try:
         prediction_result = classifier_service.predict(contents, top_k=5, language=language)
+    except ServiceUnavailableError as sue:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(sue),
+        )
     except ValueError as ve:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

@@ -63,6 +63,8 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
     model = genai.GenerativeModel("gemini-1.5-flash")
 
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    if max(img.size) > 1024:
+        img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
     lang_label = "Tamil" if str(language).lower().startswith("ta") else "English"
 
     prompt = (
