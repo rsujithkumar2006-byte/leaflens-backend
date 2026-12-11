@@ -292,7 +292,7 @@ class PlantClassifierService:
             return {
                 "model_status": "active",
                 "prediction_available": True,
-                "model_version": "gemini-2.0-flash",
+                "model_version": "gemini-3.8-flash",
                 "prediction": None,
                 "predicted_class": None,
                 "plant_species": "Unverified Specimen",
@@ -327,7 +327,7 @@ class PlantClassifierService:
             return {
                 "model_status": "active",
                 "prediction_available": True,
-                "model_version": "gemini-2.0-flash",
+                "model_version": "gemini-3.8-flash",
                 "prediction": None,
                 "crop": crop,
                 "disease": disease,
@@ -367,7 +367,7 @@ class PlantClassifierService:
         return {
             "model_status": "active",
             "prediction_available": True,
-            "model_version": "gemini-2.0-flash",
+            "model_version": "gemini-3.8-flash",
             "prediction": prediction_label,
             "crop": crop,
             "disease": disease,

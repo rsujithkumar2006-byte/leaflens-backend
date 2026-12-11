@@ -63,7 +63,6 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
     import google.generativeai as genai
 
     genai.configure(api_key=api_key)
-    model = genai.GenerativeModel("gemini-2.0-flash")
 
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     if max(img.size) > 1024:
@@ -82,12 +81,22 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         f"Translate all text in JSON to {lang_label}."
     )
 
-    try:
-        response = model.generate_content([prompt, img])
-        parsed = _extract_json_payload(getattr(response, "text", "") or "{}")
-    except Exception as exc:
-        logger.exception(f"Gemini API call failed ({type(exc).__name__}): {exc}")
-        raise
+    candidate_models = ["gemini-3.8-flash", "gemini-1.5-flash", "gemini-1.5-pro"]
+    parsed = None
+    last_exc = None
+    for model_name in candidate_models:
+        try:
+            model = genai.GenerativeModel(model_name)
+            response = model.generate_content([prompt, img])
+            parsed = _extract_json_payload(getattr(response, "text", "") or "{}")
+            break
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(f"Gemini model '{model_name}' failed ({type(exc).__name__}): {exc}")
+
+    if parsed is None:
+        logger.error(f"All Gemini models failed; last error ({type(last_exc).__name__}): {last_exc}")
+        raise last_exc
 
     status_raw = str(parsed.get("status", "NOT_A_PLANT")).upper().strip()
     if status_raw not in ("HEALTHY", "SICK", "NOT_A_PLANT"):
