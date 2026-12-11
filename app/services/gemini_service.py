@@ -5,10 +5,13 @@ Loads GEMINI_API_KEY from environment or backend/.env.
 """
 import io
 import json
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List
+
+logger = logging.getLogger("LeafLensGemini")
 
 from dotenv import load_dotenv
 from PIL import Image
@@ -60,7 +63,7 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
     import google.generativeai as genai
 
     genai.configure(api_key=api_key)
-    model = genai.GenerativeModel("gemini-1.5-flash")
+    model = genai.GenerativeModel("gemini-2.0-flash")
 
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     if max(img.size) > 1024:
@@ -79,8 +82,12 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         f"Translate all text in JSON to {lang_label}."
     )
 
-    response = model.generate_content([prompt, img])
-    parsed = _extract_json_payload(getattr(response, "text", "") or "{}")
+    try:
+        response = model.generate_content([prompt, img])
+        parsed = _extract_json_payload(getattr(response, "text", "") or "{}")
+    except Exception as exc:
+        logger.exception(f"Gemini API call failed ({type(exc).__name__}): {exc}")
+        raise
 
     status_raw = str(parsed.get("status", "NOT_A_PLANT")).upper().strip()
     if status_raw not in ("HEALTHY", "SICK", "NOT_A_PLANT"):

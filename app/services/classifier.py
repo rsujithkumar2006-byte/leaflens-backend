@@ -292,7 +292,7 @@ class PlantClassifierService:
             return {
                 "model_status": "active",
                 "prediction_available": True,
-                "model_version": "gemini-1.5-flash",
+                "model_version": "gemini-2.0-flash",
                 "prediction": None,
                 "predicted_class": None,
                 "plant_species": "Unverified Specimen",
@@ -327,7 +327,7 @@ class PlantClassifierService:
             return {
                 "model_status": "active",
                 "prediction_available": True,
-                "model_version": "gemini-1.5-flash",
+                "model_version": "gemini-2.0-flash",
                 "prediction": None,
                 "crop": crop,
                 "disease": disease,
@@ -367,7 +367,7 @@ class PlantClassifierService:
         return {
             "model_status": "active",
             "prediction_available": True,
-            "model_version": "gemini-1.5-flash",
+            "model_version": "gemini-2.0-flash",
             "prediction": prediction_label,
             "crop": crop,
             "disease": disease,
@@ -401,15 +401,14 @@ class PlantClassifierService:
         falling back to the local PyTorch MobileNetV3-Small pipeline otherwise.
         """
         if not self._custom_checkpoint:
-            try:
-                from app.services.gemini_service import is_gemini_configured
-                if is_gemini_configured():
+            from app.services.gemini_service import is_gemini_configured
+            if is_gemini_configured():
+                try:
                     return self._predict_with_gemini(image_input, language=language)
-            except Exception as gem_exc:
-                logger.warning(f"Gemini inference failed; checking PyTorch fallback: {gem_exc}")
-                if importlib.util.find_spec("torch") is None:
+                except Exception as gem_exc:
+                    logger.error(f"Gemini inference failed ({type(gem_exc).__name__}): {gem_exc}")
                     raise ServiceUnavailableError(
-                        "AI service is temporarily busy (Gemini limit). Please try again in a few seconds."
+                        "AI service is temporarily busy. Please try again."
                     ) from gem_exc
 
         if not self.is_checkpoint_available():
