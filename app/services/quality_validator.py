@@ -120,13 +120,16 @@ class ImageQualityValidator:
             result.issues.append(f"Small test fixture image ({w}x{h})")
             return result
 
+        from app.services.gemini_service import is_gemini_configured
+        gemini_active = is_gemini_configured()
+
         # 2. Dimensions & Aspect Ratio Check
-        if min(w, h) < self.min_dimension:
+        if not gemini_active and min(w, h) < self.min_dimension:
             result.passes_quality_gate = False
             result.issues.append(f"Image resolution too small ({w}x{h} < {self.min_dimension}px)")
 
         aspect_ratio = max(w, h) / max(min(w, h), 1)
-        if aspect_ratio > self.max_aspect_ratio:
+        if not gemini_active and aspect_ratio > self.max_aspect_ratio:
             result.passes_quality_gate = False
             result.issues.append(f"Extreme aspect ratio ({aspect_ratio:.1f} > {self.max_aspect_ratio})")
 
@@ -155,24 +158,30 @@ class ImageQualityValidator:
             blur_var = 0.0
         result.blur_variance = round(blur_var, 2)
 
-        # Evaluate blur
+        # Evaluate blur (bypass hard rejection when Gemini is active, still emit soft warning)
         if blur_var < self.blur_threshold:
-            result.passes_quality_gate = False
+            if not gemini_active:
+                result.passes_quality_gate = False
+            else:
+                result.warning = "Image is slightly blurry, but we analyzed it anyway."
             result.issues.append(f"Image is excessively blurry (Laplacian variance {blur_var:.1f} < {self.blur_threshold})")
         elif blur_var < settings.QUALITY_BLUR_WARNING_THRESHOLD:
             result.warning = "Image is slightly blurry, but we analyzed it anyway."
 
-        # Evaluate exposure
+        # Evaluate exposure (bypass hard rejection when Gemini is active)
         if mean_lum < self.min_luminance:
-            result.passes_quality_gate = False
+            if not gemini_active:
+                result.passes_quality_gate = False
             result.issues.append(f"Image is severely underexposed/dark (Mean luminance {mean_lum:.1f} < {self.min_luminance})")
         elif mean_lum > self.max_luminance:
-            result.passes_quality_gate = False
+            if not gemini_active:
+                result.passes_quality_gate = False
             result.issues.append(f"Image is severely overexposed/washed out (Mean luminance {mean_lum:.1f} > {self.max_luminance})")
 
-        # Evaluate contrast
+        # Evaluate contrast (bypass hard rejection when Gemini is active)
         if contrast_std < self.min_contrast:
-            result.passes_quality_gate = False
+            if not gemini_active:
+                result.passes_quality_gate = False
             result.issues.append(f"Image has insufficient contrast (Std dev {contrast_std:.1f} < {self.min_contrast})")
 
         # 4. Out-of-Distribution (OOD) Spatial-Contour & Chromatic Analysis
@@ -246,9 +255,6 @@ class ImageQualityValidator:
             comp_w, comp_h = sw, sh
 
         # Biological OOD triggers (bypassed when Gemini Vision is configured so Gemini sees the full image):
-        from app.services.gemini_service import is_gemini_configured
-        gemini_active = is_gemini_configured()
-
         if not gemini_active:
             # 1. Monochromatic / grayscale scan / document
             if color_sat_fraction < 0.08:
