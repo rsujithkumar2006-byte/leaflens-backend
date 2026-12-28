@@ -324,6 +324,9 @@ class PlantClassifierService:
         actions = g_res.get("actions") or []
         maintenance = g_res.get("maintenance") or []
         recovery = g_res.get("recovery") or []
+        medicine_plan = g_res.get("medicine_plan") or []
+        medicine_summary = g_res.get("medicine_summary") or ""
+        expert_advice_needed = bool(g_res.get("expert_advice_needed", False))
         why = g_res.get("why") or ""
         voice_summary = g_res.get("voice_summary") or ""
 
@@ -340,6 +343,9 @@ class PlantClassifierService:
                 "actions": actions,
                 "maintenance": [],
                 "recovery": [],
+                "medicine_plan": [],
+                "medicine_summary": "",
+                "expert_advice_needed": False,
                 "voice_summary": voice_summary,
                 "predicted_class": "NOT_A_PLANT",
                 "plant_species": crop,
@@ -385,6 +391,9 @@ class PlantClassifierService:
             "actions": actions,
             "maintenance": maintenance,
             "recovery": recovery,
+            "medicine_plan": medicine_plan,
+            "medicine_summary": medicine_summary,
+            "expert_advice_needed": expert_advice_needed,
             "voice_summary": voice_summary,
             "predicted_class": prediction_label,
             "plant_species": crop,

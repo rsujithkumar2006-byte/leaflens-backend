@@ -47,7 +47,7 @@ def _extract_json_payload(raw_text: str) -> Dict[str, Any]:
 def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str, Any]:
     """
     Analyzes a plant leaf, fruit, or vegetable photograph using Gemini Vision.
-    Returns normalized dict:
+    Returns normalized dict including maintenance, recovery, and safe medicine guidance:
       {
         "status": "HEALTHY" | "SICK" | "NOT_A_PLANT",
         "crop": str,
@@ -57,6 +57,9 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         "actions": List[str],
         "maintenance": List[str],
         "recovery": List[str],
+        "medicine_plan": List[Dict[str, str]],
+        "medicine_summary": str,
+        "expert_advice_needed": bool,
         "voice_summary": str
       }
     """
@@ -78,17 +81,15 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
     prompt = (
         "You are a friendly expert agricultural botanist helping farmers.\n"
         "Analyze this image carefully.\n"
-        "Rules:\n"
-        "- If it is NOT a plant, leaf, fruit, or vegetable, return status: 'NOT_A_PLANT', crop: 'Unknown', disease: null, actions: [], maintenance: [], recovery: [].\n"
-        "- If it is a plant/leaf, identify whether it is HEALTHY or SICK and name the disease (or null if healthy).\n"
-        "- If it is a fruit/vegetable, check for freshness or visible rot/disease.\n"
-        "- Explain 'why' in simple farmer-friendly words (under 25 words): why it looks healthy OR why this disease likely happened.\n"
-        "- Provide 3 immediate 'actions' steps for the farmer.\n"
-        "- For HEALTHY plants, provide 3 'maintenance' steps covering watering, sunlight, and soil care. For SICK plants, 'maintenance' may be [].\n"
-        "- For SICK plants, provide 3 'recovery' steps covering recovery and prevention. For HEALTHY plants, 'recovery' may be [].\n"
-        "- Never recommend specific unverified chemical dosages.\n"
-        "- Write 'voice_summary' as 2-3 natural conversational sentences combining crop, status, why, and the top care/recovery step.\n"
-        f"- Translate ALL text values in the JSON strictly into {lang_label}.\n"
+        "STRICT SAFETY RULES:\n"
+        "- Never invent brand names or give exact chemical dosages (never write ml/L or g/L).\n"
+        "- Never promise 100% cure; say the plant 'may recover with proper care'.\n"
+        "- Prefer Organic and Biological/IPM options first. Mention Chemical only as a safe category/class with label & KVK/agricultural officer consultation warning.\n"
+        "- If the image is NOT a plant, leaf, fruit, or vegetable: set status='NOT_A_PLANT', crop='Unknown', disease=null, actions=[], maintenance=[], recovery=[], medicine_plan=[], expert_advice_needed=false.\n"
+        "- If HEALTHY: set maintenance to 3-4 practical care steps (watering, sunlight, soil, nutrients, preventive care); recovery=[]; medicine_plan=[]; medicine_summary='No medicine needed. Follow maintenance care.'; expert_advice_needed=false; voice_summary starts by saying the plant is healthy and explains how to maintain it.\n"
+        "- If SICK: set recovery to 3-4 steps to cure and develop/regrow the damaged plant; medicine_plan to 1-3 safe options (Organic/Biological first); if disease/crop is uncertain set medicine_plan=[] and expert_advice_needed=true; voice_summary clearly explains the problem, how to recover/develop the plant, and mentions the safe medicine option + safety note.\n"
+        "- Explain 'why' in simple farmer-friendly words (under 25 words).\n"
+        f"- Translate ALL text values (except medicine_plan.type which must stay exactly 'Organic', 'Biological', or 'Chemical') strictly into {lang_label}.\n"
         "Output STRICT JSON only matching this schema:\n"
         "{\n"
         '  "status": "HEALTHY" | "SICK" | "NOT_A_PLANT",\n'
@@ -97,8 +98,19 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         '  "confidence": 0-100,\n'
         '  "why": "string",\n'
         '  "actions": ["step1", "step2", "step3"],\n'
-        '  "maintenance": ["step1", "step2", "step3"],\n'
-        '  "recovery": ["step1", "step2", "step3"],\n'
+        '  "maintenance": ["step1", "step2", "step3", "step4"],\n'
+        '  "recovery": ["step1", "step2", "step3", "step4"],\n'
+        '  "medicine_plan": [\n'
+        '    {\n'
+        '      "type": "Organic" | "Biological" | "Chemical",\n'
+        '      "name": "string",\n'
+        '      "purpose": "string",\n'
+        '      "how_to_use": "string",\n'
+        '      "safety_note": "string"\n'
+        '    }\n'
+        '  ],\n'
+        '  "medicine_summary": "string",\n'
+        '  "expert_advice_needed": true | false,\n'
         '  "voice_summary": "string"\n'
         "}"
     )
@@ -130,10 +142,38 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         conf_val = 0.0
     conf_val = max(0.0, min(100.0, conf_val))
 
-    def _clean_list(raw_val: Any) -> List[str]:
+    def _clean_list(raw_val: Any, limit: int = 4) -> List[str]:
         if not isinstance(raw_val, list):
             return []
-        return [str(item).strip() for item in raw_val if str(item).strip()][:3]
+        return [str(item).strip() for item in raw_val if str(item).strip()][:limit]
+
+    default_safety = (
+        "லேபிள் அறிவுரைப்படி பயன்படுத்தவும்; உள்ளூர் வேளாண் அதிகாரி / KVK-ஐ கலந்தாலோசிக்கவும்."
+        if is_tamil
+        else "Use as per label; consult local agricultural officer / KVK before spraying."
+    )
+
+    def _clean_medicine_plan(raw_val: Any) -> List[Dict[str, str]]:
+        if not isinstance(raw_val, list):
+            return []
+        cleaned: List[Dict[str, str]] = []
+        for item in raw_val[:3]:
+            if not isinstance(item, dict):
+                continue
+            raw_type = str(item.get("type") or "Organic").strip().capitalize()
+            if raw_type not in ("Organic", "Biological", "Chemical"):
+                raw_type = "Organic"
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            cleaned.append({
+                "type": raw_type,
+                "name": name,
+                "purpose": str(item.get("purpose") or "").strip(),
+                "how_to_use": str(item.get("how_to_use") or "").strip(),
+                "safety_note": str(item.get("safety_note") or default_safety).strip(),
+            })
+        return cleaned
 
     if status_raw == "NOT_A_PLANT":
         default_why = "இது செடி அல்லது பழம் அல்ல." if is_tamil else "Not a plant or fruit."
@@ -151,18 +191,48 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
             "actions": [],
             "maintenance": [],
             "recovery": [],
+            "medicine_plan": [],
+            "medicine_summary": "",
+            "expert_advice_needed": False,
             "voice_summary": default_voice,
         }
 
     crop = str(parsed.get("crop") or "Unknown").strip()
     raw_disease = parsed.get("disease")
-    disease = None if raw_disease is None or str(raw_disease).strip().lower() in ("", "none", "null") else str(raw_disease).strip()
+    disease = (
+        None
+        if raw_disease is None or str(raw_disease).strip().lower() in ("", "none", "null")
+        else str(raw_disease).strip()
+    )
     why = str(parsed.get("why") or "").strip()
-    actions = _clean_list(parsed.get("actions"))
-    maintenance = _clean_list(parsed.get("maintenance"))
-    recovery = _clean_list(parsed.get("recovery"))
-    voice_summary = str(parsed.get("voice_summary") or "").strip()
+    actions = _clean_list(parsed.get("actions"), limit=3)
+    maintenance = _clean_list(parsed.get("maintenance"), limit=4)
+    recovery = _clean_list(parsed.get("recovery"), limit=4)
 
+    if status_raw == "HEALTHY":
+        recovery = []
+        medicine_plan: List[Dict[str, str]] = []
+        medicine_summary = (
+            "மருந்து தேவை இல்லை. பராமரிப்பு மட்டும் பின்பற்றவும்."
+            if is_tamil
+            else "No medicine needed. Follow maintenance care."
+        )
+        expert_advice_needed = False
+    else:
+        medicine_plan = _clean_medicine_plan(parsed.get("medicine_plan"))
+        expert_advice_needed = bool(parsed.get("expert_advice_needed", False)) or len(medicine_plan) == 0
+        medicine_summary = str(parsed.get("medicine_summary") or "").strip()
+        if not medicine_summary:
+            if medicine_plan:
+                medicine_summary = (
+                    f"பாதுகாப்பான விருப்பம்: {medicine_plan[0]['name']}. {default_safety}"
+                    if is_tamil
+                    else f"Safe option: {medicine_plan[0]['name']}. {default_safety}"
+                )
+            else:
+                medicine_summary = default_safety
+
+    voice_summary = str(parsed.get("voice_summary") or "").strip()
     if not voice_summary:
         if status_raw == "HEALTHY":
             top_care = maintenance[0] if maintenance else (actions[0] if actions else "")
@@ -175,9 +245,9 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
             top_step = recovery[0] if recovery else (actions[0] if actions else "")
             label = disease or ("நோய்" if is_tamil else "disease")
             voice_summary = (
-                f"{crop}-க்கு {label} பாதிப்பு உள்ளது. {why} {top_step}".strip()
+                f"{crop}-க்கு {label} பாதிப்பு உள்ளது. {why} {top_step} {medicine_summary}".strip()
                 if is_tamil
-                else f"Your {crop} shows {label}. {why} {top_step}".strip()
+                else f"Your {crop} shows {label}. {why} {top_step} {medicine_summary}".strip()
             )
 
     return {
@@ -189,5 +259,8 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         "actions": actions,
         "maintenance": maintenance,
         "recovery": recovery,
+        "medicine_plan": medicine_plan,
+        "medicine_summary": medicine_summary,
+        "expert_advice_needed": expert_advice_needed,
         "voice_summary": voice_summary,
     }

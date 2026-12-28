@@ -79,6 +79,14 @@ class LeafPredictionItem(BaseModel):
     confidence_pct: str
 
 
+class MedicineOption(BaseModel):
+    type: str = Field(default="Organic", description="'Organic', 'Biological', or 'Chemical'")
+    name: str
+    purpose: str = ""
+    how_to_use: str = ""
+    safety_note: str = ""
+
+
 class LeafAnalysisReport(BaseModel):
     status: str = Field(default="active", description="'active' or 'awaiting_trained_checkpoint'")
     prediction: Optional[str] = Field(default=None, description="Binary prediction: 'HEALTHY', 'SICK', or None")
@@ -97,6 +105,9 @@ class LeafAnalysisReport(BaseModel):
     actions: List[str] = Field(default_factory=list)
     maintenance: List[str] = Field(default_factory=list)
     recovery: List[str] = Field(default_factory=list)
+    medicine_plan: List[MedicineOption] = Field(default_factory=list)
+    medicine_summary: Optional[str] = None
+    expert_advice_needed: bool = False
     voice_summary: Optional[str] = None
     top_predictions: List[LeafPredictionItem] = Field(default_factory=list)
 

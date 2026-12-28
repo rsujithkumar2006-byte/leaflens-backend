@@ -230,6 +230,9 @@ async def analyze_image(
         actions=prediction_result.get("actions") or [],
         maintenance=prediction_result.get("maintenance") or [],
         recovery=prediction_result.get("recovery") or [],
+        medicine_plan=prediction_result.get("medicine_plan") or [],
+        medicine_summary=prediction_result.get("medicine_summary"),
+        expert_advice_needed=bool(prediction_result.get("expert_advice_needed", False)),
         voice_summary=prediction_result.get("voice_summary"),
         top_predictions=prediction_result.get("top_predictions", []),
     )
