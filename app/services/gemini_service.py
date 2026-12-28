@@ -86,7 +86,7 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         "- Never promise 100% cure; say the plant 'may recover with proper care'.\n"
         "- Prefer Organic and Biological/IPM options first. Mention Chemical only as a safe category/class with label & KVK/agricultural officer consultation warning.\n"
         "- If the image is NOT a plant, leaf, fruit, or vegetable: set status='NOT_A_PLANT', crop='Unknown', disease=null, actions=[], maintenance=[], recovery=[], medicine_plan=[], expert_advice_needed=false.\n"
-        "- If HEALTHY: set maintenance to 3-4 practical care steps (watering, sunlight, soil, nutrients, preventive care); recovery=[]; medicine_plan=[]; medicine_summary='No medicine needed. Follow maintenance care.'; expert_advice_needed=false; voice_summary starts by saying the plant is healthy and explains how to maintain it.\n"
+        f"- If HEALTHY: tailor 'maintenance' to 3-4 steps SPECIFIC to the exact identified plant/crop (its specific sunlight hours, watering frequency/method, soil type/drainage, and nutrients/pruning needs). Never output generic repeated lines that fit every plant. Set recovery=[]; medicine_plan=[]; medicine_summary='No medicine needed. Follow maintenance care.'; expert_advice_needed=false. Write 'voice_summary' in {lang_label} starting with the identified plant name and sharing 2-3 specific care tips for that exact plant.\n"
         "- If SICK: set recovery to 3-4 steps to cure and develop/regrow the damaged plant; medicine_plan to 1-3 safe options (Organic/Biological first); if disease/crop is uncertain set medicine_plan=[] and expert_advice_needed=true; voice_summary clearly explains the problem, how to recover/develop the plant, and mentions the safe medicine option + safety note.\n"
         "- Explain 'why' in simple farmer-friendly words (under 25 words).\n"
         f"- Translate ALL text values (except medicine_plan.type which must stay exactly 'Organic', 'Biological', or 'Chemical') strictly into {lang_label}.\n"
@@ -235,11 +235,11 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
     voice_summary = str(parsed.get("voice_summary") or "").strip()
     if not voice_summary:
         if status_raw == "HEALTHY":
-            top_care = maintenance[0] if maintenance else (actions[0] if actions else "")
+            care_tips = " ".join(maintenance[:3]) if maintenance else (actions[0] if actions else "")
             voice_summary = (
-                f"{crop} ஆரோக்கியமாக உள்ளது. {why} {top_care}".strip()
+                f"{crop} ஆரோக்கியமாக உள்ளது. {why} {care_tips}".strip()
                 if is_tamil
-                else f"Your {crop} looks healthy. {why} {top_care}".strip()
+                else f"Your {crop} looks healthy. {why} {care_tips}".strip()
             )
         else:
             top_step = recovery[0] if recovery else (actions[0] if actions else "")
