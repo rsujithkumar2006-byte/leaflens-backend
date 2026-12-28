@@ -77,7 +77,16 @@ def compact_rag_json(data: Dict[str, Any], max_chars: int = RAG_MAX_CHARS) -> st
 
     trimmed = dict(data)
     # Drop verbose optional fields progressively until within budget
-    for drop_key in ("prevention_guides", "nutrients", "irrigation", "soil", "growing", "causes"):
+    for drop_key in (
+        "prevention_guides",
+        "weed_management",
+        "fertilizer_schedule",
+        "nutrients",
+        "irrigation",
+        "soil",
+        "growing",
+        "causes",
+    ):
         if drop_key in trimmed:
             trimmed.pop(drop_key, None)
             serialized = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
@@ -161,6 +170,43 @@ def resolve_plant(query: str) -> Optional[Dict[str, Any]]:
                     "category": row.get("category"),
                     "source": row.get("source"),
                 }
+        # Fallback: exact case-insensitive lookup in public.plant_aliases
+        try:
+            alias_resp = (
+                client.table("plant_aliases")
+                .select("plant_id")
+                .ilike("alias_text", norm)
+                .limit(1)
+                .execute()
+            )
+            alias_rows = getattr(alias_resp, "data", None) or []
+            if alias_rows and alias_rows[0].get("plant_id") is not None:
+                pid = alias_rows[0]["plant_id"]
+                matched_row = next((r for r in rows if r.get("id") == pid), None)
+                if matched_row is None:
+                    p_resp = (
+                        client.table("plants")
+                        .select("id,slug,english_name,tamil_name,scientific_name,family,category,source")
+                        .eq("id", pid)
+                        .limit(1)
+                        .execute()
+                    )
+                    p_rows = getattr(p_resp, "data", None) or []
+                    matched_row = p_rows[0] if p_rows else None
+                if matched_row is not None:
+                    return {
+                        "id": matched_row.get("id"),
+                        "slug": matched_row.get("slug"),
+                        "english_name": matched_row.get("english_name"),
+                        "tamil_name": matched_row.get("tamil_name"),
+                        "scientific_name": matched_row.get("scientific_name"),
+                        "family": matched_row.get("family"),
+                        "category": matched_row.get("category"),
+                        "source": matched_row.get("source"),
+                    }
+        except Exception as alias_exc:
+            logger.warning(f"Supabase plant_aliases lookup failed ({type(alias_exc).__name__}): {alias_exc}")
+
         # Soft substring fallback (e.g., "Tomato plant" -> "Tomato")
         for row in rows:
             english = str(row.get("english_name") or "").strip().lower()
@@ -201,9 +247,18 @@ def lookup_plant_profile(plant_id: int) -> Dict[str, Any]:
         soil = _fetch_one("soil_requirements", "soil_type,drainage,organic_matter_notes,source")
         irrigation = _fetch_one("irrigation_guides", "water_requirement,frequency,methods,critical_stages,source")
         nutrients = _fetch_one("nutrient_guides", "macro_nutrients_npk,organic_inputs,fertilizer_notes,source")
+        fert_resp = (
+            client.table("fertilizer_schedule")
+            .select("stage,nutrient_focus,organic_option,chemical_note,source")
+            .eq("plant_id", plant_id)
+            .limit(5)
+            .execute()
+        )
+        fert_rows = getattr(fert_resp, "data", None) or []
+        weed = _fetch_one("weed_management", "common_weeds,organic_control,chemical_note,source")
 
         source = None
-        for rec in (growing, soil, irrigation, nutrients):
+        for rec in (growing, soil, irrigation, nutrients, weed):
             if rec and rec.get("source"):
                 source = rec.get("source")
                 break
@@ -217,6 +272,10 @@ def lookup_plant_profile(plant_id: int) -> Dict[str, Any]:
             profile["irrigation"] = irrigation
         if nutrients:
             profile["nutrients"] = nutrients
+        if fert_rows:
+            profile["fertilizer_schedule"] = fert_rows
+        if weed:
+            profile["weed_management"] = weed
         if source:
             profile["source"] = source
         return profile
