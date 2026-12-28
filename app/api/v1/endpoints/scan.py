@@ -237,6 +237,7 @@ async def analyze_image(
         db_verified=bool(prediction_result.get("db_verified", False)),
         db_source=prediction_result.get("db_source"),
         symptoms_from_db=prediction_result.get("symptoms_from_db"),
+        plant_profile=prediction_result.get("plant_profile"),
         top_predictions=prediction_result.get("top_predictions", []),
     )
 

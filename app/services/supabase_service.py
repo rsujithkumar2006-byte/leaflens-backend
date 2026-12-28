@@ -1,8 +1,12 @@
 """
 LeafLens AI — Supabase Verified Disease Knowledge Base Service
-Provides safe, fault-tolerant RAG lookups against the `plant_diseases` table.
+Provides safe, fault-tolerant RAG lookups against the normalized 13-table
+Tamil Nadu agricultural schema (`plants`, `growing_guides`, `soil_requirements`,
+`irrigation_guides`, `nutrient_guides`, `plant_diseases`, `treatments`,
+`prevention_guides`, etc.) while preserving backward-compatible fallbacks.
 Never exposes SUPABASE_URL or SUPABASE_ANON_KEY to clients or logs.
 """
+import json
 import logging
 import os
 from pathlib import Path
@@ -17,9 +21,15 @@ if _BACKEND_ENV_PATH.exists():
     load_dotenv(dotenv_path=_BACKEND_ENV_PATH, override=False)
 
 TABLE_NAME = "plant_diseases"
+RAG_MAX_CHARS = 1500
 SELECT_COLUMNS = (
     "plant_name,scientific_name,disease_name,symptoms,causes,"
     "treatment,prevention,severity,source"
+)
+DISEASE_RAG_COLUMNS = (
+    "id,plant_id,plant_name,scientific_name,disease_name,disease_name_ta,"
+    "scientific_disease_name,symptoms,causes,treatment,prevention,"
+    "organic_management,biological_management,chemical_management,severity,source"
 )
 
 
@@ -59,8 +69,217 @@ def normalize_text_list(value: Any) -> Optional[List[str]]:
     return parts or None
 
 
+def compact_rag_json(data: Dict[str, Any], max_chars: int = RAG_MAX_CHARS) -> str:
+    """Serializes RAG context into compact JSON strictly capped at max_chars."""
+    serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) <= max_chars:
+        return serialized
+
+    trimmed = dict(data)
+    # Drop verbose optional fields progressively until within budget
+    for drop_key in ("prevention_guides", "nutrients", "irrigation", "soil", "growing", "causes"):
+        if drop_key in trimmed:
+            trimmed.pop(drop_key, None)
+            serialized = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+            if len(serialized) <= max_chars:
+                return serialized
+
+    return serialized[:max_chars]
+
+
+def _safe_count(client: Any, table_name: str, col: str = "id") -> int:
+    resp = client.table(table_name).select(col, count="exact").limit(1).execute()
+    count = getattr(resp, "count", None)
+    if count is None:
+        data = getattr(resp, "data", None) or []
+        return len(data)
+    return int(count)
+
+
+def resolve_plant(query: str) -> Optional[Dict[str, Any]]:
+    """
+    Normalizes crop query and matches `public.plants` across:
+    english_name, tamil_name, scientific_name, or common_aliases (case-insensitive).
+    """
+    if not query or not is_supabase_configured():
+        return None
+
+    norm = query.strip().lower()
+    if not norm:
+        return None
+
+    try:
+        client = _get_client()
+        if client is None:
+            return None
+        resp = (
+            client.table("plants")
+            .select("id,slug,english_name,tamil_name,scientific_name,family,category,common_aliases,source")
+            .limit(50)
+            .execute()
+        )
+        rows = getattr(resp, "data", None) or []
+        for row in rows:
+            english = str(row.get("english_name") or "").strip().lower()
+            tamil = str(row.get("tamil_name") or "").strip().lower()
+            scientific = str(row.get("scientific_name") or "").strip().lower()
+            slug = str(row.get("slug") or "").strip().lower()
+            aliases = [str(a).strip().lower() for a in (row.get("common_aliases") or []) if a]
+            if norm in (english, tamil, scientific, slug) or norm in aliases:
+                return {
+                    "id": row.get("id"),
+                    "slug": row.get("slug"),
+                    "english_name": row.get("english_name"),
+                    "tamil_name": row.get("tamil_name"),
+                    "scientific_name": row.get("scientific_name"),
+                    "family": row.get("family"),
+                    "category": row.get("category"),
+                    "source": row.get("source"),
+                }
+        # Soft substring fallback (e.g., "Tomato plant" -> "Tomato")
+        for row in rows:
+            english = str(row.get("english_name") or "").strip().lower()
+            tamil = str(row.get("tamil_name") or "").strip().lower()
+            if (english and english in norm) or (tamil and tamil in norm):
+                return {
+                    "id": row.get("id"),
+                    "slug": row.get("slug"),
+                    "english_name": row.get("english_name"),
+                    "tamil_name": row.get("tamil_name"),
+                    "scientific_name": row.get("scientific_name"),
+                    "family": row.get("family"),
+                    "category": row.get("category"),
+                    "source": row.get("source"),
+                }
+        return None
+    except Exception as exc:
+        logger.warning(f"Supabase resolve_plant failed ({type(exc).__name__}): {exc}")
+        return None
+
+
+def lookup_plant_profile(plant_id: int) -> Dict[str, Any]:
+    """Fetches compact growing, soil, irrigation, and nutrient guides for a plant_id."""
+    if not plant_id or not is_supabase_configured():
+        return {}
+
+    try:
+        client = _get_client()
+        if client is None:
+            return {}
+
+        def _fetch_one(table: str, cols: str) -> Optional[Dict[str, Any]]:
+            resp = client.table(table).select(cols).eq("plant_id", plant_id).limit(1).execute()
+            rows = getattr(resp, "data", None) or []
+            return rows[0] if rows else None
+
+        growing = _fetch_one("growing_guides", "climate,sunlight,season,spacing,sowing_method,source")
+        soil = _fetch_one("soil_requirements", "soil_type,drainage,organic_matter_notes,source")
+        irrigation = _fetch_one("irrigation_guides", "water_requirement,frequency,methods,critical_stages,source")
+        nutrients = _fetch_one("nutrient_guides", "macro_nutrients_npk,organic_inputs,fertilizer_notes,source")
+
+        source = None
+        for rec in (growing, soil, irrigation, nutrients):
+            if rec and rec.get("source"):
+                source = rec.get("source")
+                break
+
+        profile: Dict[str, Any] = {}
+        if growing:
+            profile["growing"] = growing
+        if soil:
+            profile["soil"] = soil
+        if irrigation:
+            profile["irrigation"] = irrigation
+        if nutrients:
+            profile["nutrients"] = nutrients
+        if source:
+            profile["source"] = source
+        return profile
+    except Exception as exc:
+        logger.warning(f"Supabase lookup_plant_profile failed ({type(exc).__name__}): {exc}")
+        return {}
+
+
+def _treatment_priority(item: Dict[str, Any]) -> int:
+    t = str(item.get("type") or "").strip().lower()
+    if t == "organic":
+        return 0
+    if t == "biological":
+        return 1
+    return 2
+
+
+def lookup_disease_rag(plant_id: int, disease_name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """
+    Fetches verified disease row by plant_id + disease name (English or Tamil),
+    plus up to 3 treatments (Organic/Biological first) and up to 2 prevention_guides.
+    """
+    if not plant_id or not disease_name or not is_supabase_configured():
+        return None
+
+    clean_disease = disease_name.strip()
+    if not clean_disease:
+        return None
+
+    try:
+        client = _get_client()
+        if client is None:
+            return None
+
+        resp = (
+            client.table(TABLE_NAME)
+            .select(DISEASE_RAG_COLUMNS)
+            .eq("plant_id", plant_id)
+            .or_(f"disease_name.ilike.%{clean_disease}%,disease_name_ta.ilike.%{clean_disease}%")
+            .limit(1)
+            .execute()
+        )
+        rows = getattr(resp, "data", None) or []
+        if not rows:
+            return None
+
+        disease_row = rows[0]
+        treat_resp = (
+            client.table("treatments")
+            .select("type,name,purpose,safe_usage_note,safety_note,source")
+            .eq("plant_id", plant_id)
+            .limit(6)
+            .execute()
+        )
+        raw_treatments = getattr(treat_resp, "data", None) or []
+        ordered_treatments = sorted(raw_treatments, key=_treatment_priority)[:3]
+
+        prev_resp = (
+            client.table("prevention_guides")
+            .select("category,guidance,source")
+            .eq("plant_id", plant_id)
+            .limit(2)
+            .execute()
+        )
+        prevention_rows = getattr(prev_resp, "data", None) or []
+
+        return {
+            "source": disease_row.get("source"),
+            "disease_name": disease_row.get("disease_name"),
+            "disease_name_ta": disease_row.get("disease_name_ta"),
+            "symptoms": disease_row.get("symptoms"),
+            "causes": disease_row.get("causes"),
+            "treatment": disease_row.get("treatment"),
+            "prevention": disease_row.get("prevention"),
+            "organic_management": disease_row.get("organic_management"),
+            "biological_management": disease_row.get("biological_management"),
+            "chemical_management": disease_row.get("chemical_management"),
+            "severity": disease_row.get("severity"),
+            "treatments": ordered_treatments,
+            "prevention_guides": prevention_rows,
+        }
+    except Exception as exc:
+        logger.warning(f"Supabase lookup_disease_rag failed ({type(exc).__name__}): {exc}")
+        return None
+
+
 def lookup_disease(plant_name: str, disease_name: Optional[str]) -> Optional[Dict[str, Any]]:
-    """Case-insensitive lookup in `plant_diseases` matching plant_name and disease_name."""
+    """Case-insensitive fallback lookup in `plant_diseases` matching plant_name and disease_name."""
     if not plant_name or not disease_name:
         return None
     if not is_supabase_configured():
@@ -91,7 +310,7 @@ def lookup_disease(plant_name: str, disease_name: Optional[str]) -> Optional[Dic
 
 
 def lookup_healthy_care(plant_name: str) -> Optional[Dict[str, Any]]:
-    """Case-insensitive lookup in `plant_diseases` for healthy care info of a plant."""
+    """Case-insensitive fallback lookup in `plant_diseases` for healthy care info of a plant."""
     if not plant_name:
         return None
     if not is_supabase_configured():
@@ -121,7 +340,7 @@ def lookup_healthy_care(plant_name: str) -> Optional[Dict[str, Any]]:
 
 
 def get_db_health() -> Dict[str, Any]:
-    """Checks Supabase configuration and `plant_diseases` reachability."""
+    """Checks Supabase configuration and table counts (backward-compatible row_count)."""
     configured = is_supabase_configured()
     if not configured:
         return {
@@ -138,15 +357,20 @@ def get_db_health() -> Dict[str, Any]:
                 "table_reachable": False,
                 "row_count": -1,
             }
-        resp = client.table(TABLE_NAME).select("plant_name", count="exact").limit(1).execute()
-        count = getattr(resp, "count", None)
-        if count is None:
-            data = getattr(resp, "data", None) or []
-            count = len(data)
+
+        disease_count = _safe_count(client, TABLE_NAME, "plant_name")
+        counts: Dict[str, int] = {"plant_diseases": disease_count}
+        for tbl in ("plants", "treatments", "growth_stages"):
+            try:
+                counts[tbl] = _safe_count(client, tbl, "id")
+            except Exception:
+                counts[tbl] = -1
+
         return {
             "supabase_configured": True,
             "table_reachable": True,
-            "row_count": int(count),
+            "row_count": disease_count,
+            "counts": counts,
         }
     except Exception as exc:
         logger.warning(f"Supabase health check failed ({type(exc).__name__}): {exc}")

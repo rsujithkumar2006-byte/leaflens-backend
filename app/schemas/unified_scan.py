@@ -112,6 +112,7 @@ class LeafAnalysisReport(BaseModel):
     db_verified: bool = False
     db_source: Optional[str] = None
     symptoms_from_db: Optional[List[str]] = None
+    plant_profile: Optional[Dict[str, Any]] = None
     top_predictions: List[LeafPredictionItem] = Field(default_factory=list)
 
 

@@ -332,6 +332,7 @@ class PlantClassifierService:
         db_verified = bool(g_res.get("db_verified", False))
         db_source = g_res.get("db_source")
         symptoms_from_db = g_res.get("symptoms_from_db")
+        plant_profile = g_res.get("plant_profile")
 
         if status_str == "NOT_A_PLANT":
             return {
@@ -353,6 +354,7 @@ class PlantClassifierService:
                 "db_verified": False,
                 "db_source": None,
                 "symptoms_from_db": None,
+                "plant_profile": None,
                 "predicted_class": "NOT_A_PLANT",
                 "plant_species": crop,
                 "diagnosis": "Not a Plant",
@@ -404,6 +406,7 @@ class PlantClassifierService:
             "db_verified": db_verified,
             "db_source": db_source,
             "symptoms_from_db": symptoms_from_db,
+            "plant_profile": plant_profile,
             "predicted_class": prediction_label,
             "plant_species": crop,
             "diagnosis": display_disease,

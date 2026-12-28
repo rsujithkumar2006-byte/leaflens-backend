@@ -198,6 +198,7 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
             "db_verified": False,
             "db_source": None,
             "symptoms_from_db": None,
+            "plant_profile": None,
         }
 
     crop = str(parsed.get("crop") or "Unknown").strip()
@@ -215,12 +216,28 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
     db_verified = False
     db_source = None
     symptoms_from_db: Optional[List[str]] = None
+    plant_profile: Optional[Dict[str, Any]] = None
 
     from app.services.supabase_service import (
+        compact_rag_json,
         lookup_disease,
+        lookup_disease_rag,
         lookup_healthy_care,
+        lookup_plant_profile,
         normalize_text_list,
+        resolve_plant,
     )
+
+    resolved_plant = resolve_plant(crop)
+    resolved_plant_id = resolved_plant.get("id") if resolved_plant else None
+    if resolved_plant:
+        plant_profile = {
+            "english_name": resolved_plant.get("english_name"),
+            "tamil_name": resolved_plant.get("tamil_name"),
+            "scientific_name": resolved_plant.get("scientific_name"),
+            "family": resolved_plant.get("family"),
+            "category": resolved_plant.get("category"),
+        }
 
     if status_raw == "HEALTHY":
         recovery = []
@@ -232,35 +249,65 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         )
         expert_advice_needed = False
 
+        merged: List[str] = list(maintenance)
+        if resolved_plant_id:
+            profile_data = lookup_plant_profile(resolved_plant_id)
+            if profile_data:
+                db_verified = True
+                db_source = str(profile_data.get("source") or resolved_plant.get("source") or "").strip() or None
+                g = profile_data.get("growing") or {}
+                s = profile_data.get("soil") or {}
+                ir = profile_data.get("irrigation") or {}
+                nu = profile_data.get("nutrients") or {}
+                for raw_tip in (
+                    g.get("sunlight"),
+                    ir.get("methods"),
+                    s.get("drainage"),
+                    nu.get("organic_inputs"),
+                ):
+                    tip = str(raw_tip or "").strip()
+                    if tip and tip not in merged:
+                        merged.append(tip)
+
         healthy_row = lookup_healthy_care(crop)
         if healthy_row:
             db_verified = True
-            db_source = str(healthy_row.get("source") or "").strip() or None
+            if not db_source:
+                db_source = str(healthy_row.get("source") or "").strip() or None
             db_prev = normalize_text_list(healthy_row.get("prevention")) or []
             db_treat = normalize_text_list(healthy_row.get("treatment")) or []
-            merged: List[str] = []
-            for tip in [*maintenance, *db_prev, *db_treat]:
+            for tip in [*db_prev, *db_treat]:
                 if tip and tip not in merged:
                     merged.append(tip)
-            if merged:
-                maintenance = merged[:4]
+
+        if merged:
+            maintenance = merged[:4]
     else:
         medicine_plan = _clean_medicine_plan(parsed.get("medicine_plan"))
         expert_advice_needed = bool(parsed.get("expert_advice_needed", False)) or len(medicine_plan) == 0
         medicine_summary = str(parsed.get("medicine_summary") or "").strip()
 
-        disease_row = lookup_disease(crop, disease)
+        disease_row = (
+            lookup_disease_rag(resolved_plant_id, disease)
+            if resolved_plant_id
+            else None
+        )
+        if not disease_row:
+            disease_row = lookup_disease(crop, disease)
+
         if disease_row:
             db_verified = True
             db_source = str(disease_row.get("source") or "").strip() or None
             symptoms_from_db = normalize_text_list(disease_row.get("symptoms"))
+            rag_context = compact_rag_json(disease_row, max_chars=1500)
             rag_prompt = (
                 "Use ONLY this verified database info (do not invent treatments or dosages).\n"
                 f"Generate strict JSON with keys `why`, `actions`, `recovery`, `medicine_plan`, "
                 f"`medicine_summary`, `voice_summary`, `maintenance` strictly in {lang_label} "
                 f"(keep `medicine_plan[].type` as 'Organic', 'Biological', or 'Chemical').\n"
-                "Keep NO exact chemical dosage (no ml/L, no g/L); include KVK/agri officer safety note.\n"
-                f"DB info: {json.dumps(disease_row, ensure_ascii=False)}"
+                "Prefer Organic/Biological first; keep NO exact chemical dosage (no ml/L, no g/L); "
+                "include KVK/agri officer safety note; never promise 100% cure.\n"
+                f"DB info: {rag_context}"
             )
             rag_parsed = None
             for model_name in candidate_models:
@@ -337,4 +384,5 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         "db_verified": db_verified,
         "db_source": db_source,
         "symptoms_from_db": symptoms_from_db,
+        "plant_profile": plant_profile,
     }
