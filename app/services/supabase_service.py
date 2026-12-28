@@ -87,6 +87,31 @@ def compact_rag_json(data: Dict[str, Any], max_chars: int = RAG_MAX_CHARS) -> st
     return serialized[:max_chars]
 
 
+def normalize_disease_name(s: str) -> str:
+    """Normalizes a disease name or alias for matching (lowercase, stripped)."""
+    return str(s or "").strip().lower()
+
+
+def _lookup_disease_id_by_alias(client: Any, disease_name: str) -> Optional[int]:
+    """Resolves a disease_id via `public.disease_aliases` using case-insensitive ILIKE."""
+    clean = normalize_disease_name(disease_name)
+    if not clean:
+        return None
+    try:
+        alias_resp = (
+            client.table("disease_aliases")
+            .select("disease_id")
+            .ilike("alias_text", f"%{clean}%")
+            .limit(1)
+            .execute()
+        )
+        rows = getattr(alias_resp, "data", None) or []
+        return rows[0].get("disease_id") if rows else None
+    except Exception as exc:
+        logger.warning(f"Supabase alias lookup failed ({type(exc).__name__}): {exc}")
+        return None
+
+
 def _safe_count(client: Any, table_name: str, col: str = "id") -> int:
     resp = client.table(table_name).select(col, count="exact").limit(1).execute()
     count = getattr(resp, "count", None)
@@ -236,6 +261,17 @@ def lookup_disease_rag(plant_id: int, disease_name: Optional[str]) -> Optional[D
         )
         rows = getattr(resp, "data", None) or []
         if not rows:
+            alias_disease_id = _lookup_disease_id_by_alias(client, clean_disease)
+            if alias_disease_id is not None:
+                alias_row_resp = (
+                    client.table(TABLE_NAME)
+                    .select(DISEASE_RAG_COLUMNS)
+                    .eq("id", alias_disease_id)
+                    .limit(1)
+                    .execute()
+                )
+                rows = getattr(alias_row_resp, "data", None) or []
+        if not rows:
             return None
 
         disease_row = rows[0]
@@ -303,7 +339,22 @@ def lookup_disease(plant_name: str, disease_name: Optional[str]) -> Optional[Dic
             .execute()
         )
         rows = getattr(resp, "data", None) or []
-        return rows[0] if rows else None
+        if rows:
+            return rows[0]
+
+        alias_disease_id = _lookup_disease_id_by_alias(client, clean_disease)
+        if alias_disease_id is not None:
+            alias_row_resp = (
+                client.table(TABLE_NAME)
+                .select(SELECT_COLUMNS)
+                .eq("id", alias_disease_id)
+                .limit(1)
+                .execute()
+            )
+            alias_rows = getattr(alias_row_resp, "data", None) or []
+            if alias_rows:
+                return alias_rows[0]
+        return None
     except Exception as exc:
         logger.warning(f"Supabase lookup_disease failed ({type(exc).__name__}): {exc}")
         return None
@@ -360,7 +411,7 @@ def get_db_health() -> Dict[str, Any]:
 
         disease_count = _safe_count(client, TABLE_NAME, "plant_name")
         counts: Dict[str, int] = {"plant_diseases": disease_count}
-        for tbl in ("plants", "treatments", "growth_stages"):
+        for tbl in ("plants", "treatments", "growth_stages", "plant_varieties", "disease_aliases"):
             try:
                 counts[tbl] = _safe_count(client, tbl, "id")
             except Exception:
