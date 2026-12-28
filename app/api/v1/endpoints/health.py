@@ -25,3 +25,11 @@ async def health_check():
         "cors_origins": settings.CORS_ORIGINS,
         "phase": "Phase 1 - Foundation & Core Architecture",
     }
+
+
+@router.get("/health/db", summary="Supabase Database Health Check")
+async def database_health_check():
+    """Returns Supabase configuration status, table reachability, and row count."""
+    from app.services.supabase_service import get_db_health
+
+    return get_db_health()

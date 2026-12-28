@@ -234,6 +234,9 @@ async def analyze_image(
         medicine_summary=prediction_result.get("medicine_summary"),
         expert_advice_needed=bool(prediction_result.get("expert_advice_needed", False)),
         voice_summary=prediction_result.get("voice_summary"),
+        db_verified=bool(prediction_result.get("db_verified", False)),
+        db_source=prediction_result.get("db_source"),
+        symptoms_from_db=prediction_result.get("symptoms_from_db"),
         top_predictions=prediction_result.get("top_predictions", []),
     )
 

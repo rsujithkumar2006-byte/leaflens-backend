@@ -109,6 +109,9 @@ class LeafAnalysisReport(BaseModel):
     medicine_summary: Optional[str] = None
     expert_advice_needed: bool = False
     voice_summary: Optional[str] = None
+    db_verified: bool = False
+    db_source: Optional[str] = None
+    symptoms_from_db: Optional[List[str]] = None
     top_predictions: List[LeafPredictionItem] = Field(default_factory=list)
 
 

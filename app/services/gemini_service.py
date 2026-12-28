@@ -9,7 +9,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("LeafLensGemini")
 
@@ -195,6 +195,9 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
             "medicine_summary": "",
             "expert_advice_needed": False,
             "voice_summary": default_voice,
+            "db_verified": False,
+            "db_source": None,
+            "symptoms_from_db": None,
         }
 
     crop = str(parsed.get("crop") or "Unknown").strip()
@@ -209,6 +212,16 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
     maintenance = _clean_list(parsed.get("maintenance"), limit=4)
     recovery = _clean_list(parsed.get("recovery"), limit=4)
 
+    db_verified = False
+    db_source = None
+    symptoms_from_db: Optional[List[str]] = None
+
+    from app.services.supabase_service import (
+        lookup_disease,
+        lookup_healthy_care,
+        normalize_text_list,
+    )
+
     if status_raw == "HEALTHY":
         recovery = []
         medicine_plan: List[Dict[str, str]] = []
@@ -218,10 +231,68 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
             else "No medicine needed. Follow maintenance care."
         )
         expert_advice_needed = False
+
+        healthy_row = lookup_healthy_care(crop)
+        if healthy_row:
+            db_verified = True
+            db_source = str(healthy_row.get("source") or "").strip() or None
+            db_prev = normalize_text_list(healthy_row.get("prevention")) or []
+            db_treat = normalize_text_list(healthy_row.get("treatment")) or []
+            merged: List[str] = []
+            for tip in [*maintenance, *db_prev, *db_treat]:
+                if tip and tip not in merged:
+                    merged.append(tip)
+            if merged:
+                maintenance = merged[:4]
     else:
         medicine_plan = _clean_medicine_plan(parsed.get("medicine_plan"))
         expert_advice_needed = bool(parsed.get("expert_advice_needed", False)) or len(medicine_plan) == 0
         medicine_summary = str(parsed.get("medicine_summary") or "").strip()
+
+        disease_row = lookup_disease(crop, disease)
+        if disease_row:
+            db_verified = True
+            db_source = str(disease_row.get("source") or "").strip() or None
+            symptoms_from_db = normalize_text_list(disease_row.get("symptoms"))
+            rag_prompt = (
+                "Use ONLY this verified database info (do not invent treatments or dosages).\n"
+                f"Generate strict JSON with keys `why`, `actions`, `recovery`, `medicine_plan`, "
+                f"`medicine_summary`, `voice_summary`, `maintenance` strictly in {lang_label} "
+                f"(keep `medicine_plan[].type` as 'Organic', 'Biological', or 'Chemical').\n"
+                "Keep NO exact chemical dosage (no ml/L, no g/L); include KVK/agri officer safety note.\n"
+                f"DB info: {json.dumps(disease_row, ensure_ascii=False)}"
+            )
+            rag_parsed = None
+            for model_name in candidate_models:
+                try:
+                    rag_model = genai.GenerativeModel(model_name)
+                    rag_resp = rag_model.generate_content(rag_prompt)
+                    rag_parsed = _extract_json_payload(getattr(rag_resp, "text", "") or "{}")
+                    break
+                except Exception as rag_exc:
+                    logger.warning(f"Gemini RAG enrichment failed on '{model_name}' ({type(rag_exc).__name__}): {rag_exc}")
+            if isinstance(rag_parsed, dict):
+                why = str(rag_parsed.get("why") or why).strip()
+                rag_actions = _clean_list(rag_parsed.get("actions"), limit=3)
+                if rag_actions:
+                    actions = rag_actions
+                rag_recovery = _clean_list(rag_parsed.get("recovery"), limit=4)
+                if rag_recovery:
+                    recovery = rag_recovery
+                rag_maintenance = _clean_list(rag_parsed.get("maintenance"), limit=4)
+                if rag_maintenance:
+                    maintenance = rag_maintenance
+                rag_med = _clean_medicine_plan(rag_parsed.get("medicine_plan"))
+                if rag_med:
+                    medicine_plan = rag_med
+                    expert_advice_needed = bool(rag_parsed.get("expert_advice_needed", expert_advice_needed))
+                rag_med_sum = str(rag_parsed.get("medicine_summary") or "").strip()
+                if rag_med_sum:
+                    medicine_summary = rag_med_sum
+                rag_voice = str(rag_parsed.get("voice_summary") or "").strip()
+                if rag_voice:
+                    parsed["voice_summary"] = rag_voice
+
         if not medicine_summary:
             if medicine_plan:
                 medicine_summary = (
@@ -263,4 +334,7 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         "medicine_summary": medicine_summary,
         "expert_advice_needed": expert_advice_needed,
         "voice_summary": voice_summary,
+        "db_verified": db_verified,
+        "db_source": db_source,
+        "symptoms_from_db": symptoms_from_db,
     }

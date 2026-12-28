@@ -329,6 +329,9 @@ class PlantClassifierService:
         expert_advice_needed = bool(g_res.get("expert_advice_needed", False))
         why = g_res.get("why") or ""
         voice_summary = g_res.get("voice_summary") or ""
+        db_verified = bool(g_res.get("db_verified", False))
+        db_source = g_res.get("db_source")
+        symptoms_from_db = g_res.get("symptoms_from_db")
 
         if status_str == "NOT_A_PLANT":
             return {
@@ -347,6 +350,9 @@ class PlantClassifierService:
                 "medicine_summary": "",
                 "expert_advice_needed": False,
                 "voice_summary": voice_summary,
+                "db_verified": False,
+                "db_source": None,
+                "symptoms_from_db": None,
                 "predicted_class": "NOT_A_PLANT",
                 "plant_species": crop,
                 "diagnosis": "Not a Plant",
@@ -395,6 +401,9 @@ class PlantClassifierService:
             "medicine_summary": medicine_summary,
             "expert_advice_needed": expert_advice_needed,
             "voice_summary": voice_summary,
+            "db_verified": db_verified,
+            "db_source": db_source,
+            "symptoms_from_db": symptoms_from_db,
             "predicted_class": prediction_label,
             "plant_species": crop,
             "diagnosis": display_disease,
