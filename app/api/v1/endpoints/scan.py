@@ -226,6 +226,11 @@ async def analyze_image(
         user_message=user_message,
         calibrated_confidence=prediction_result.get("calibrated_confidence"),
         confidence_margin=prediction_result.get("confidence_margin"),
+        why=prediction_result.get("why"),
+        actions=prediction_result.get("actions") or [],
+        maintenance=prediction_result.get("maintenance") or [],
+        recovery=prediction_result.get("recovery") or [],
+        voice_summary=prediction_result.get("voice_summary"),
         top_predictions=prediction_result.get("top_predictions", []),
     )
 

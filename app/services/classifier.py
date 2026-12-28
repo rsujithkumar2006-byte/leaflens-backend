@@ -318,10 +318,14 @@ class PlantClassifierService:
         g_res = diagnose_leaf_or_fruit(img_bytes, language=language)
         status_str = g_res["status"]
         crop = g_res["crop"]
-        disease = g_res["disease"]
+        disease = g_res.get("disease")
         conf_pct_num = g_res["confidence"]
         conf_norm = round(conf_pct_num / 100.0, 4)
-        actions = g_res["actions"]
+        actions = g_res.get("actions") or []
+        maintenance = g_res.get("maintenance") or []
+        recovery = g_res.get("recovery") or []
+        why = g_res.get("why") or ""
+        voice_summary = g_res.get("voice_summary") or ""
 
         if status_str == "NOT_A_PLANT":
             return {
@@ -331,8 +335,12 @@ class PlantClassifierService:
                 "prediction": None,
                 "crop": crop,
                 "disease": disease,
+                "why": why,
                 "advice": actions,
                 "actions": actions,
+                "maintenance": [],
+                "recovery": [],
+                "voice_summary": voice_summary,
                 "predicted_class": "NOT_A_PLANT",
                 "plant_species": crop,
                 "diagnosis": "Not a Plant",
@@ -348,18 +356,19 @@ class PlantClassifierService:
                 "top_predictions": [],
                 "top_alternatives": [],
                 "inference_device": "gemini-api",
-                "disclaimer": "Powered by Gemini 1.5 Flash botanical vision.",
+                "disclaimer": "Powered by Gemini Vision botanical analysis.",
                 "severity_assessment": None,
                 "segmentation_available": False,
             }
 
         is_healthy = status_str == "HEALTHY"
         prediction_label = "HEALTHY" if is_healthy else "SICK"
+        display_disease = disease or ("Healthy Foliage" if is_healthy else "Plant Disease")
         top_item = {
             "rank": 1,
-            "class_name": f"{crop}___{disease}",
+            "class_name": f"{crop}___{display_disease}",
             "species": crop,
-            "condition": disease,
+            "condition": display_disease,
             "is_healthy": is_healthy,
             "confidence": conf_norm,
             "confidence_pct": f"{conf_pct_num:.0f}%",
@@ -371,11 +380,15 @@ class PlantClassifierService:
             "prediction": prediction_label,
             "crop": crop,
             "disease": disease,
+            "why": why,
             "advice": actions,
             "actions": actions,
+            "maintenance": maintenance,
+            "recovery": recovery,
+            "voice_summary": voice_summary,
             "predicted_class": prediction_label,
             "plant_species": crop,
-            "diagnosis": disease,
+            "diagnosis": display_disease,
             "is_healthy": is_healthy,
             "confidence": conf_norm,
             "confidence_pct": f"{conf_pct_num:.0f}%",
@@ -384,13 +397,13 @@ class PlantClassifierService:
             "confidence_tier": "high" if conf_norm >= 0.70 else "moderate",
             "outcome": "HIGH_CONFIDENCE",
             "safety_verdict": "ACCEPTED",
-            "user_message": f"{crop}: {disease}",
+            "user_message": f"{crop}: {display_disease}",
             "warning": quality_result.warning,
             "quality_assessment": quality_result.model_dump(),
             "top_predictions": [top_item],
             "top_alternatives": [],
             "inference_device": "gemini-api",
-            "disclaimer": "Powered by Gemini 1.5 Flash botanical vision.",
+            "disclaimer": "Powered by Gemini Vision botanical analysis.",
             "severity_assessment": None,
             "segmentation_available": False,
         }

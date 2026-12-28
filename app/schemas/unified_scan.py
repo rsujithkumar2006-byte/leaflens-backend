@@ -93,6 +93,11 @@ class LeafAnalysisReport(BaseModel):
     user_message: Optional[str] = None
     calibrated_confidence: Optional[float] = None
     confidence_margin: Optional[float] = None
+    why: Optional[str] = None
+    actions: List[str] = Field(default_factory=list)
+    maintenance: List[str] = Field(default_factory=list)
+    recovery: List[str] = Field(default_factory=list)
+    voice_summary: Optional[str] = None
     top_predictions: List[LeafPredictionItem] = Field(default_factory=list)
 
 
