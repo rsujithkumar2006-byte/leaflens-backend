@@ -187,6 +187,9 @@ def get_weather(district_slug: str, lang: str = "en") -> Dict[str, Any]:
         data = resp.json()
     except Exception as exc:
         logger.warning(f"Open-Meteo fetch failed for '{slug}' ({type(exc).__name__}): {exc}")
+        if cached is not None:
+            logger.info(f"Returning stale cached weather for '{slug}' ({norm_lang}) after fetch failure")
+            return cached[1]
         raise WeatherUnavailableError("Weather service is temporarily unavailable. Please try again.") from exc
 
     cur = data.get("current") or {}

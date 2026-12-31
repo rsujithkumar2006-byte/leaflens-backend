@@ -18,7 +18,7 @@ from app.services.supabase_service import (
     lookup_plant_profile,
     resolve_plant,
 )
-from app.services.weather_service import get_weather
+from app.services.weather_service import TN_DISTRICTS, get_weather
 
 logger = logging.getLogger("LeafLensChat")
 
@@ -138,6 +138,20 @@ def _is_weather_question(message: str) -> bool:
     return any(kw in low for kw in WEATHER_KEYWORDS)
 
 
+def _extract_district_from_message(message: str) -> Optional[str]:
+    """Parses a Tamil Nadu district slug from free text (English, slug, or Tamil name)."""
+    low = (message or "").strip().lower()
+    if not low:
+        return None
+    for d in TN_DISTRICTS:
+        slug = str(d.get("slug") or "").lower()
+        name_en = str(d.get("name_en") or "").lower()
+        name_ta = str(d.get("name_ta") or "").lower()
+        if (name_en and name_en in low) or (slug and slug in low) or (name_ta and name_ta in low):
+            return slug
+    return None
+
+
 def _default_suggested_questions(lang: str) -> List[str]:
     if lang == "ta":
         return [
@@ -173,23 +187,28 @@ def answer_agri_question(
     sources: List[str] = []
     db_verified = False
 
-    # 1. Optional weather context
-    if district and _is_weather_question(clean_message):
-        try:
-            w = get_weather(district, norm_lang)
-            cur = w.get("current") or {}
-            risk = w.get("disease_risk_hint") or {}
-            rag_bundle["weather"] = {
-                "district": w["district"]["name_ta"] if norm_lang == "ta" else w["district"]["name_en"],
-                "temp_c": cur.get("temp_c"),
-                "humidity_pct": cur.get("humidity_pct"),
-                "rain_prob_pct": cur.get("rain_probability_pct"),
-                "condition": cur.get("condition_ta") if norm_lang == "ta" else cur.get("condition_en"),
-                "disease_risk": risk.get("level"),
-            }
-            sources.append("Open-Meteo")
-        except Exception as exc:
-            logger.warning(f"Chat weather lookup skipped: {exc}")
+    # 1. Optional weather context (accept explicit district OR parse from message)
+    if _is_weather_question(clean_message):
+        effective_district = (district or "").strip() or _extract_district_from_message(clean_message)
+        if effective_district:
+            try:
+                w = get_weather(effective_district, norm_lang)
+                cur = w.get("current") or {}
+                risk = w.get("disease_risk_hint") or {}
+                rag_bundle["weather"] = {
+                    "district": w["district"]["name_ta"] if norm_lang == "ta" else w["district"]["name_en"],
+                    "temp_c": cur.get("temp_c"),
+                    "humidity_pct": cur.get("humidity_pct"),
+                    "rain_prob_pct": cur.get("rain_probability_pct"),
+                    "condition": cur.get("condition_ta") if norm_lang == "ta" else cur.get("condition_en"),
+                    "disease_risk": risk.get("level"),
+                }
+                sources.append("Open-Meteo")
+                db_verified = True
+            except Exception as exc:
+                logger.exception(
+                    f"Chat weather lookup skipped for '{effective_district}' ({type(exc).__name__}): {str(exc)[:200]}"
+                )
 
     # 2. Supabase RAG lookup (exact match first, then substring crop extraction fallback)
     resolved = resolve_plant(clean_message)
@@ -262,7 +281,7 @@ def answer_agri_question(
     reply_text = ""
     last_model = ""
     last_exc: Optional[Exception] = None
-    for model_name in CANDIDATE_MODELS:
+    for idx, model_name in enumerate(CANDIDATE_MODELS):
         last_model = model_name
         try:
             model = genai.GenerativeModel(model_name)
@@ -274,6 +293,9 @@ def answer_agri_question(
             last_exc = exc
             short_msg = str(exc)[:200]
             logger.warning(f"Chat model '{model_name}' failed ({type(exc).__name__}): {short_msg}")
+            if idx < len(CANDIDATE_MODELS) - 1:
+                delay = 2.0 if idx == 0 else 0.5
+                time.sleep(delay)
 
     if not reply_text:
         err_type = type(last_exc).__name__ if last_exc else "EmptyResponse"
@@ -281,6 +303,9 @@ def answer_agri_question(
         logger.exception(
             f"All Gemini chat models failed (last_model='{last_model}', error_type={err_type}): {err_msg}"
         )
+        low_err = err_msg.lower()
+        if any(tok in low_err for tok in ("429", "503", "resource_exhausted", "quota", "rate")):
+            raise ServiceUnavailableError("AI service is temporarily busy. Please retry in 5 seconds.")
         raise ServiceUnavailableError("AI service is temporarily busy. Please try again.")
 
     # Deduplicate sources preserving order
