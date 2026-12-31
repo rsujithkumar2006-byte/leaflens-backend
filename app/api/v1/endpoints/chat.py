@@ -1,6 +1,7 @@
 """
 LeafLens AI — RAG-Connected Agricultural AI Chat Endpoint
 """
+import asyncio
 from typing import List, Literal, Optional
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
@@ -31,7 +32,8 @@ async def chat_endpoint(payload: ChatRequest):
             if payload.history
             else []
         )
-        return answer_agri_question(
+        return await asyncio.to_thread(
+            answer_agri_question,
             message=payload.message,
             language=payload.language,
             district=payload.district,

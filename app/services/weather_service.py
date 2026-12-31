@@ -69,6 +69,93 @@ TN_DISTRICTS: List[Dict[str, Any]] = [
 
 _DISTRICTS_BY_SLUG: Dict[str, Dict[str, Any]] = {d["slug"]: d for d in TN_DISTRICTS}
 
+# Common aliases and spelling variations mapped to canonical district slugs
+DISTRICT_ALIASES: Dict[str, str] = {
+    "madras": "chennai",
+    "trichy": "tiruchirappalli",
+    "tiruchi": "tiruchirappalli",
+    "trichinopoly": "tiruchirappalli",
+    "திருச்சி": "tiruchirappalli",
+    "kovai": "coimbatore",
+    "coimbatoor": "coimbatore",
+    "கோவை": "coimbatore",
+    "tanjore": "thanjavur",
+    "tuticorin": "thoothukudi",
+    "thoothukkudi": "thoothukudi",
+    "ooty": "nilgiris",
+    "udhagamandalam": "nilgiris",
+    "nilgiri": "nilgiris",
+    "villupuram": "viluppuram",
+    "kancheepuram": "kanchipuram",
+    "tirupattur": "tirupathur",
+    "ramnad": "ramanathapuram",
+    "dindugal": "dindigul",
+    "tiruvallore": "tiruvallur",
+    "nagercoil": "kanyakumari",
+    "kanniyakumari": "kanyakumari",
+    "sivagangai": "sivaganga",
+    "thiruvarur": "tiruvarur",
+    "thiruvannamalai": "tiruvannamalai",
+    "thirunelveli": "tirunelveli",
+    "tirupur": "tiruppur",
+    "virudunagar": "virudhunagar",
+    "kumbakonam": "thanjavur",
+}
+
+
+def resolve_district_slug(raw_text: Optional[str]) -> Optional[str]:
+    """
+    Resolves a Tamil Nadu district slug from an exact slug, alias, spelling variation,
+    or free-text message (English or Tamil). Longest match wins.
+    """
+    low = (raw_text or "").strip().lower()
+    if not low:
+        return None
+
+    # 1. Exact slug or alias
+    if low in _DISTRICTS_BY_SLUG:
+        return low
+    if low in DISTRICT_ALIASES:
+        return DISTRICT_ALIASES[low]
+
+    # 2. Substring match across canonical names, slugs, and aliases (longest first)
+    candidates: List[Tuple[int, str]] = []
+    for d in TN_DISTRICTS:
+        slug = d["slug"]
+        for term in (slug, d["name_en"].lower(), d["name_ta"].lower()):
+            if term and term in low:
+                candidates.append((len(term), slug))
+    for alias, slug in DISTRICT_ALIASES.items():
+        if alias and alias in low:
+            candidates.append((len(alias), slug))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def validate_weather_payload(payload: Any) -> bool:
+    """Validates that a weather payload has required structure and numeric fields."""
+    if not isinstance(payload, dict):
+        return False
+    district = payload.get("district")
+    current = payload.get("current")
+    if not isinstance(district, dict) or not isinstance(current, dict):
+        return False
+    if not district.get("slug") and not district.get("name_en"):
+        return False
+    temp = current.get("temp_c")
+    hum = current.get("humidity_pct")
+    if temp is None or hum is None:
+        return False
+    try:
+        float(temp)
+        float(hum)
+    except (TypeError, ValueError):
+        return False
+    return True
+
 # In-memory cache: {(slug, lang): (expires_at_monotonic, payload_dict)}
 _WEATHER_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
 
