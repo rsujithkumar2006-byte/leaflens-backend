@@ -4,14 +4,16 @@ Uses existing Supabase helpers + Gemini text models + optional Weather context.
 Strictly enforces: <= 1500 char RAG context, last 6 history messages,
 no torch fallback, no fabricated dosages/brands, honest db_verified vs ai_generated flag.
 """
-import json
 import logging
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.classifier import ServiceUnavailableError
 from app.services.gemini_service import get_gemini_api_key
 from app.services.supabase_service import (
+    _get_client,
     compact_rag_json,
+    is_supabase_configured,
     lookup_disease_rag,
     lookup_plant_profile,
     resolve_plant,
@@ -33,6 +35,102 @@ WEATHER_KEYWORDS = (
 )
 
 CANDIDATE_MODELS = ["gemini-3.8-flash", "gemini-1.5-flash", "gemini-1.5-pro"]
+CROP_CACHE_TTL_SECONDS = 10 * 60
+
+# In-memory cache: (expires_at_monotonic, plants_rows, alias_rows)
+_CROP_CACHE: Optional[Tuple[float, List[Dict[str, Any]], List[Dict[str, Any]]]] = None
+
+
+def clear_crop_cache() -> None:
+    """Clears the in-memory crop/alias cache (useful for unit tests)."""
+    global _CROP_CACHE
+    _CROP_CACHE = None
+
+
+def _get_cached_crop_index() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetches plants and plant_aliases once and caches in memory for 10 minutes."""
+    global _CROP_CACHE
+    now_mono = time.monotonic()
+    if _CROP_CACHE is not None and now_mono < _CROP_CACHE[0]:
+        return _CROP_CACHE[1], _CROP_CACHE[2]
+
+    if not is_supabase_configured():
+        return [], []
+
+    try:
+        client = _get_client()
+        if client is None:
+            return [], []
+
+        plants_resp = (
+            client.table("plants")
+            .select("id,english_name,tamil_name,scientific_name,common_aliases")
+            .execute()
+        )
+        plants_rows = list(getattr(plants_resp, "data", None) or [])
+
+        try:
+            aliases_resp = (
+                client.table("plant_aliases")
+                .select("plant_id,alias_text")
+                .execute()
+            )
+            alias_rows = list(getattr(aliases_resp, "data", None) or [])
+        except Exception as alias_exc:
+            logger.warning(f"plant_aliases fetch skipped ({type(alias_exc).__name__}): {alias_exc}")
+            alias_rows = []
+
+        _CROP_CACHE = (now_mono + CROP_CACHE_TTL_SECONDS, plants_rows, alias_rows)
+        return plants_rows, alias_rows
+    except Exception as exc:
+        logger.warning(f"Crop cache fetch failed ({type(exc).__name__}): {exc}")
+        return [], []
+
+
+def extract_crop_candidates(message: str) -> List[Any]:
+    """
+    Finds matching plant IDs whose name or alias (len >= 3) appears as a substring
+    of the lowercased message. Ordered longest match first so e.g. 'tomato plant'
+    beats 'tomato'.
+    """
+    norm_msg = (message or "").strip().lower()
+    if len(norm_msg) < 3:
+        return []
+
+    plants_rows, alias_rows = _get_cached_crop_index()
+    matches: List[Tuple[int, Any]] = []
+
+    for row in plants_rows:
+        pid = row.get("id")
+        if pid is None:
+            continue
+        names: List[str] = []
+        for field in ("english_name", "tamil_name", "scientific_name"):
+            val = str(row.get(field) or "").strip().lower()
+            if val:
+                names.append(val)
+        for alias in (row.get("common_aliases") or []):
+            val = str(alias or "").strip().lower()
+            if val:
+                names.append(val)
+
+        for term in names:
+            if len(term) >= 3 and term in norm_msg:
+                matches.append((len(term), pid))
+
+    for alias_row in alias_rows:
+        pid = alias_row.get("plant_id")
+        term = str(alias_row.get("alias_text") or "").strip().lower()
+        if pid is not None and len(term) >= 3 and term in norm_msg:
+            matches.append((len(term), pid))
+
+    # Prefer longest match first and deduplicate preserving order
+    matches.sort(key=lambda item: item[0], reverse=True)
+    ordered_ids: List[Any] = []
+    for _, pid in matches:
+        if pid not in ordered_ids:
+            ordered_ids.append(pid)
+    return ordered_ids
 
 
 def _is_weather_question(message: str) -> bool:
@@ -93,8 +191,9 @@ def answer_agri_question(
         except Exception as exc:
             logger.warning(f"Chat weather lookup skipped: {exc}")
 
-    # 2. Supabase RAG lookup (reusing existing resolve_plant + profile + disease_rag)
+    # 2. Supabase RAG lookup (exact match first, then substring crop extraction fallback)
     resolved = resolve_plant(clean_message)
+    pid: Any = None
     if resolved and resolved.get("id") is not None:
         pid = resolved["id"]
         rag_bundle["plant"] = {
@@ -102,6 +201,21 @@ def answer_agri_question(
             "tamil_name": resolved.get("tamil_name"),
             "scientific_name": resolved.get("scientific_name"),
         }
+    else:
+        candidates = extract_crop_candidates(clean_message)
+        if candidates:
+            pid = candidates[0]
+            plants_rows, _ = _get_cached_crop_index()
+            for row in plants_rows:
+                if row.get("id") == pid:
+                    rag_bundle["plant"] = {
+                        "english_name": row.get("english_name"),
+                        "tamil_name": row.get("tamil_name"),
+                        "scientific_name": row.get("scientific_name"),
+                    }
+                    break
+
+    if pid is not None:
         profile = lookup_plant_profile(pid)
         if profile:
             db_verified = True
@@ -146,8 +260,10 @@ def answer_agri_question(
 
     genai.configure(api_key=api_key)
     reply_text = ""
+    last_model = ""
     last_exc: Optional[Exception] = None
     for model_name in CANDIDATE_MODELS:
+        last_model = model_name
         try:
             model = genai.GenerativeModel(model_name)
             resp = model.generate_content(full_prompt)
@@ -156,10 +272,15 @@ def answer_agri_question(
                 break
         except Exception as exc:
             last_exc = exc
-            logger.warning(f"Chat model '{model_name}' failed ({type(exc).__name__}): {exc}")
+            short_msg = str(exc)[:200]
+            logger.warning(f"Chat model '{model_name}' failed ({type(exc).__name__}): {short_msg}")
 
     if not reply_text:
-        logger.error(f"All Gemini chat models failed; last error: {last_exc}")
+        err_type = type(last_exc).__name__ if last_exc else "EmptyResponse"
+        err_msg = str(last_exc)[:200] if last_exc else "Model returned empty text"
+        logger.exception(
+            f"All Gemini chat models failed (last_model='{last_model}', error_type={err_type}): {err_msg}"
+        )
         raise ServiceUnavailableError("AI service is temporarily busy. Please try again.")
 
     # Deduplicate sources preserving order

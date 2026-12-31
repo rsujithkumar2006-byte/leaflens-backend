@@ -26,6 +26,7 @@ class Settings(BaseModel):
         "http://127.0.0.1:5173",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "https://elaborate-swan-f7a882.netlify.app",
         "https://*.hf.space",
         "*",  # Beta only — remove wildcard for production
     ]
