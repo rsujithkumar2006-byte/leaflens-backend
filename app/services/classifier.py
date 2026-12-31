@@ -316,11 +316,25 @@ class PlantClassifierService:
             }
 
         g_res = diagnose_leaf_or_fruit(img_bytes, language=language)
-        status_str = g_res["status"]
-        crop = g_res["crop"]
+        status_str = str(g_res.get("status") or "NOT_A_PLANT").upper().strip()
+        crop = str(g_res.get("crop") or "Unknown").strip()
         disease = g_res.get("disease")
-        conf_pct_num = g_res["confidence"]
+        model_used = str(g_res.get("model_used") or "gemini-3.8-flash")
+
+        # Safely parse LLM self-reported confidence (NOT statistically calibrated probability)
+        raw_conf = g_res.get("confidence")
+        conf_valid = False
+        conf_pct_num = 0.0
+        if raw_conf is not None and not isinstance(raw_conf, bool):
+            try:
+                parsed_conf = float(raw_conf)
+                if 0.0 <= parsed_conf <= 100.0:
+                    conf_pct_num = parsed_conf
+                    conf_valid = True
+            except (TypeError, ValueError):
+                conf_valid = False
         conf_norm = round(conf_pct_num / 100.0, 4)
+
         actions = g_res.get("actions") or []
         maintenance = g_res.get("maintenance") or []
         recovery = g_res.get("recovery") or []
@@ -333,12 +347,14 @@ class PlantClassifierService:
         db_source = g_res.get("db_source")
         symptoms_from_db = g_res.get("symptoms_from_db")
         plant_profile = g_res.get("plant_profile")
+        verified_fields = g_res.get("verified_fields") or []
+        safety_flagged = bool(g_res.get("safety_flagged", False))
 
         if status_str == "NOT_A_PLANT":
             return {
                 "model_status": "active",
                 "prediction_available": True,
-                "model_version": "gemini-3.8-flash",
+                "model_version": model_used,
                 "prediction": None,
                 "crop": crop,
                 "disease": disease,
@@ -355,14 +371,16 @@ class PlantClassifierService:
                 "db_source": None,
                 "symptoms_from_db": None,
                 "plant_profile": None,
+                "verified_fields": [],
+                "safety_flagged": False,
                 "predicted_class": "NOT_A_PLANT",
                 "plant_species": crop,
                 "diagnosis": "Not a Plant",
                 "is_healthy": False,
                 "confidence": conf_norm,
                 "confidence_pct": f"{conf_pct_num:.0f}%",
-                "calibrated_confidence": conf_norm,
-                "confidence_margin": 1.0,
+                "calibrated_confidence": None,
+                "confidence_margin": None,
                 "confidence_tier": "low",
                 "outcome": "NOT_A_PLANT",
                 "safety_verdict": "REJECTED",
@@ -376,21 +394,61 @@ class PlantClassifierService:
             }
 
         is_healthy = status_str == "HEALTHY"
-        prediction_label = "HEALTHY" if is_healthy else "SICK"
         display_disease = disease or ("Healthy Foliage" if is_healthy else "Plant Disease")
-        top_item = {
-            "rank": 1,
-            "class_name": f"{crop}___{display_disease}",
-            "species": crop,
-            "condition": display_disease,
-            "is_healthy": is_healthy,
-            "confidence": conf_norm,
-            "confidence_pct": f"{conf_pct_num:.0f}%",
-        }
+        disease_low = str(disease or "").strip().lower()
+        is_ambiguous_disease = (not is_healthy) and any(
+            tok in disease_low
+            for tok in ("uncertain", "unknown", "possible", "maybe", "unclear", " or ", "/")
+        )
+
+        # BUG-7: Explicit Zero-Guess uncertainty/rejection policy for uncalibrated Gemini confidence.
+        # Thresholds align with existing constants (LOW=0.50, HIGH=0.70):
+        #   - missing/invalid or < 50%  -> LOW_CONFIDENCE (REJECTED)
+        #   - 50%..69% or ambiguous     -> AMBIGUOUS_RESULT (REJECTED)
+        #   - >= 70% and unambiguous    -> HIGH_CONFIDENCE (ACCEPTED)
+        # NOTE: Gemini self-reported confidence is NOT statistically calibrated.
+        if (not conf_valid) or conf_norm < LOW_CONFIDENCE_THRESHOLD:
+            outcome = "LOW_CONFIDENCE"
+            safety_verdict = "REJECTED"
+            prediction_label = None
+            confidence_tier = "low"
+            expert_advice_needed = True
+            user_message = (
+                "Unable to identify reliably. Please capture a clearer close-up leaf photo in good daylight."
+            )
+            top_predictions = []
+        elif conf_norm < HIGH_CONFIDENCE_THRESHOLD or is_ambiguous_disease:
+            outcome = "AMBIGUOUS_RESULT"
+            safety_verdict = "REJECTED"
+            prediction_label = None
+            confidence_tier = "moderate"
+            expert_advice_needed = True
+            user_message = (
+                "Multiple possible matches or uncertain diagnosis detected. Please retake a clearer photo or consult KVK / agricultural officer."
+            )
+            top_predictions = []
+        else:
+            outcome = "HIGH_CONFIDENCE"
+            safety_verdict = "ACCEPTED"
+            prediction_label = "HEALTHY" if is_healthy else "SICK"
+            confidence_tier = "high"
+            user_message = f"{crop}: {display_disease}"
+            top_predictions = [
+                {
+                    "rank": 1,
+                    "class_name": f"{crop}___{display_disease}",
+                    "species": crop,
+                    "condition": display_disease,
+                    "is_healthy": is_healthy,
+                    "confidence": conf_norm,
+                    "confidence_pct": f"{conf_pct_num:.0f}%",
+                }
+            ]
+
         return {
             "model_status": "active",
             "prediction_available": True,
-            "model_version": "gemini-3.8-flash",
+            "model_version": model_used,
             "prediction": prediction_label,
             "crop": crop,
             "disease": disease,
@@ -407,24 +465,29 @@ class PlantClassifierService:
             "db_source": db_source,
             "symptoms_from_db": symptoms_from_db,
             "plant_profile": plant_profile,
+            "verified_fields": verified_fields,
+            "safety_flagged": safety_flagged,
             "predicted_class": prediction_label,
             "plant_species": crop,
             "diagnosis": display_disease,
             "is_healthy": is_healthy,
             "confidence": conf_norm,
             "confidence_pct": f"{conf_pct_num:.0f}%",
-            "calibrated_confidence": conf_norm,
-            "confidence_margin": 1.0,
-            "confidence_tier": "high" if conf_norm >= 0.70 else "moderate",
-            "outcome": "HIGH_CONFIDENCE",
-            "safety_verdict": "ACCEPTED",
-            "user_message": f"{crop}: {display_disease}",
+            "calibrated_confidence": None,
+            "confidence_margin": None,
+            "confidence_tier": confidence_tier,
+            "outcome": outcome,
+            "safety_verdict": safety_verdict,
+            "user_message": user_message,
             "warning": quality_result.warning,
             "quality_assessment": quality_result.model_dump(),
-            "top_predictions": [top_item],
+            "top_predictions": top_predictions,
             "top_alternatives": [],
             "inference_device": "gemini-api",
-            "disclaimer": "Powered by Gemini Vision botanical analysis.",
+            "disclaimer": (
+                "Powered by Gemini Vision botanical analysis. "
+                "Note: confidence is uncalibrated LLM self-report, not statistical probability."
+            ),
             "severity_assessment": None,
             "segmentation_available": False,
         }

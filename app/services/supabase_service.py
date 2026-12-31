@@ -101,24 +101,74 @@ def normalize_disease_name(s: str) -> str:
     return str(s or "").strip().lower()
 
 
-def _lookup_disease_id_by_alias(client: Any, disease_name: str) -> Optional[int]:
-    """Resolves a disease_id via `public.disease_aliases` using case-insensitive ILIKE."""
+def _lookup_disease_ids_by_alias(client: Any, disease_name: str) -> List[int]:
+    """Resolves candidate disease_ids via `public.disease_aliases` using case-insensitive ILIKE."""
     clean = normalize_disease_name(disease_name)
     if not clean:
-        return None
+        return []
     try:
         alias_resp = (
             client.table("disease_aliases")
             .select("disease_id")
             .ilike("alias_text", f"%{clean}%")
-            .limit(1)
+            .limit(10)
             .execute()
         )
         rows = getattr(alias_resp, "data", None) or []
-        return rows[0].get("disease_id") if rows else None
+        ids: List[int] = []
+        for r in rows:
+            did = r.get("disease_id")
+            if did is not None and did not in ids:
+                ids.append(did)
+        return ids
     except Exception as exc:
         logger.warning(f"Supabase alias lookup failed ({type(exc).__name__}): {exc}")
+        return []
+
+
+def _lookup_disease_id_by_alias(
+    client: Any,
+    disease_name: str,
+    plant_id: Optional[int] = None,
+    plant_name: Optional[str] = None,
+) -> Optional[int]:
+    """
+    Resolves a disease_id via `public.disease_aliases`, strictly scoped to the
+    target plant (by plant_id or plant_name). Never returns another crop's disease.
+    """
+    if plant_id is None and not (plant_name and plant_name.strip()):
+        logger.warning("Refusing unscoped disease alias lookup without plant_id or plant_name.")
         return None
+
+    candidate_ids = _lookup_disease_ids_by_alias(client, disease_name)
+    if not candidate_ids:
+        return None
+
+    norm_plant_name = (plant_name or "").strip().lower()
+    for cid in candidate_ids:
+        try:
+            check_resp = (
+                client.table(TABLE_NAME)
+                .select("id,plant_id,plant_name")
+                .eq("id", cid)
+                .limit(1)
+                .execute()
+            )
+            check_rows = getattr(check_resp, "data", None) or []
+            if not check_rows:
+                continue
+            row = check_rows[0]
+            if plant_id is not None:
+                if row.get("plant_id") == plant_id:
+                    return cid
+            elif norm_plant_name:
+                row_plant = str(row.get("plant_name") or "").strip().lower()
+                if row_plant and (norm_plant_name in row_plant or row_plant in norm_plant_name):
+                    return cid
+        except Exception as exc:
+            logger.warning(f"Supabase alias scope verification failed ({type(exc).__name__}): {exc}")
+            continue
+    return None
 
 
 def _safe_count(client: Any, table_name: str, col: str = "id") -> int:
@@ -320,7 +370,7 @@ def lookup_disease_rag(plant_id: int, disease_name: Optional[str]) -> Optional[D
         )
         rows = getattr(resp, "data", None) or []
         if not rows:
-            alias_disease_id = _lookup_disease_id_by_alias(client, clean_disease)
+            alias_disease_id = _lookup_disease_id_by_alias(client, clean_disease, plant_id=plant_id)
             if alias_disease_id is not None:
                 alias_row_resp = (
                     client.table(TABLE_NAME)
@@ -329,32 +379,56 @@ def lookup_disease_rag(plant_id: int, disease_name: Optional[str]) -> Optional[D
                     .limit(1)
                     .execute()
                 )
-                rows = getattr(alias_row_resp, "data", None) or []
+                alias_rows = getattr(alias_row_resp, "data", None) or []
+                rows = [r for r in alias_rows if r.get("plant_id") == plant_id]
         if not rows:
             return None
 
         disease_row = rows[0]
-        treat_resp = (
-            client.table("treatments")
-            .select("type,name,purpose,safe_usage_note,safety_note,source")
-            .eq("plant_id", plant_id)
-            .limit(6)
-            .execute()
-        )
-        raw_treatments = getattr(treat_resp, "data", None) or []
-        ordered_treatments = sorted(raw_treatments, key=_treatment_priority)[:3]
+        # Defensive cross-plant isolation check
+        if disease_row.get("plant_id") is not None and disease_row.get("plant_id") != plant_id:
+            logger.warning(
+                f"Rejected cross-plant disease row id={disease_row.get('id')} "
+                f"(row.plant_id={disease_row.get('plant_id')} != requested plant_id={plant_id})"
+            )
+            return None
 
-        prev_resp = (
+        disease_id = disease_row.get("id")
+        treat_query = (
+            client.table("treatments")
+            .select("type,name,purpose,safe_usage_note,safety_note,source,plant_id,disease_id")
+            .eq("plant_id", plant_id)
+        )
+        if disease_id is not None:
+            treat_query = treat_query.eq("disease_id", disease_id)
+        treat_resp = treat_query.limit(6).execute()
+        raw_treatments = getattr(treat_resp, "data", None) or []
+
+        # Defensive disease-scoping verification: never attach treatments from another disease/crop
+        scoped_treatments: List[Dict[str, Any]] = []
+        for t in raw_treatments:
+            t_pid = t.get("plant_id")
+            t_did = t.get("disease_id")
+            if t_pid is not None and t_pid != plant_id:
+                continue
+            if disease_id is not None and t_did is not None and t_did != disease_id:
+                continue
+            scoped_treatments.append(t)
+        ordered_treatments = sorted(scoped_treatments, key=_treatment_priority)[:3]
+
+        prev_query = (
             client.table("prevention_guides")
             .select("category,guidance,source")
             .eq("plant_id", plant_id)
-            .limit(2)
-            .execute()
         )
+        if disease_id is not None:
+            prev_query = prev_query.eq("disease_id", disease_id)
+        prev_resp = prev_query.limit(2).execute()
         prevention_rows = getattr(prev_resp, "data", None) or []
 
         return {
             "source": disease_row.get("source"),
+            "disease_id": disease_id,
             "disease_name": disease_row.get("disease_name"),
             "disease_name_ta": disease_row.get("disease_name_ta"),
             "symptoms": disease_row.get("symptoms"),
@@ -401,7 +475,7 @@ def lookup_disease(plant_name: str, disease_name: Optional[str]) -> Optional[Dic
         if rows:
             return rows[0]
 
-        alias_disease_id = _lookup_disease_id_by_alias(client, clean_disease)
+        alias_disease_id = _lookup_disease_id_by_alias(client, clean_disease, plant_name=clean_plant)
         if alias_disease_id is not None:
             alias_row_resp = (
                 client.table(TABLE_NAME)
@@ -412,7 +486,10 @@ def lookup_disease(plant_name: str, disease_name: Optional[str]) -> Optional[Dic
             )
             alias_rows = getattr(alias_row_resp, "data", None) or []
             if alias_rows:
-                return alias_rows[0]
+                row_plant = str(alias_rows[0].get("plant_name") or "").strip().lower()
+                clean_p_low = clean_plant.lower()
+                if row_plant and (clean_p_low in row_plant or row_plant in clean_p_low):
+                    return alias_rows[0]
         return None
     except Exception as exc:
         logger.warning(f"Supabase lookup_disease failed ({type(exc).__name__}): {exc}")

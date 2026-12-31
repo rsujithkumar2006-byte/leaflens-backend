@@ -5,6 +5,7 @@ Implements the 9-stage AI analysis pipeline specification, specimen upload,
 staging verification, and user collection deletion controls.
 Strictly adheres to: NO fake AI predictions or fabricated confidence scores.
 """
+import asyncio
 from datetime import datetime, timezone
 import hashlib
 import os
@@ -175,7 +176,9 @@ async def analyze_image(
 
     # 4. Execute inference service
     try:
-        prediction_result = classifier_service.predict(contents, top_k=5, language=language)
+        prediction_result = await asyncio.to_thread(
+            classifier_service.predict, contents, top_k=5, language=language
+        )
     except ServiceUnavailableError as sue:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

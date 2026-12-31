@@ -1,6 +1,11 @@
 """
 LeafLens AI — Gemini Vision Service
-Provides primary plant/fruit/vegetable diagnosis and non-plant rejection using gemini-1.5-flash.
+Provides primary plant/fruit/vegetable diagnosis and non-plant rejection using Gemini Vision.
+Includes:
+  - Bounded retry, exponential backoff + jitter, Retry-After, timeout & concurrency semaphore
+    (reusing shared helpers from chat_service.py — zero duplicate retry code)
+  - Honest db_verified semantics (never marks ungrounded Gemini text as db_verified)
+  - Deterministic server-side treatment safety sanitizer (dosages, brands, 100% cure claims)
 Loads GEMINI_API_KEY from environment or backend/.env.
 """
 import io
@@ -8,17 +13,39 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-
-logger = logging.getLogger("LeafLensGemini")
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from PIL import Image
 
+logger = logging.getLogger("LeafLensGemini")
+
 _BACKEND_ENV_PATH = Path(__file__).resolve().parent.parent.parent / ".env"
 if _BACKEND_ENV_PATH.exists():
     load_dotenv(dotenv_path=_BACKEND_ENV_PATH, override=False)
+
+CANDIDATE_MODELS = ["gemini-3.8-flash", "gemini-1.5-flash", "gemini-1.5-pro"]
+
+# Deterministic safety patterns (never block legitimate non-dosage numbers like "6 hours sunlight")
+_DOSAGE_PATTERN = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:ml|mL|g|gm|gms|grams?|kg|l|L|litre|liter|ppm|tbsp|tsp)\s*(?:/|per)\s*(?:l|L|litre|liter|ha|acre|tank|pump|10l|15l|water)\b"
+    r"|\b\d+(?:\.\d+)?%\s*(?:EC|WP|SC|WG|SL|WDG|SP|solution|spray)\b",
+    flags=re.IGNORECASE,
+)
+
+_CURE_PROMISE_PATTERN = re.compile(
+    r"\b(?:100%\s*(?:cure|cured|guaranteed|effective)|guaranteed\s+cure|completely\s+cures?\s+permanently|permanently\s+cured?)\b"
+    r"|100%\s*குணமாகும்|உறுதியாகக்?\s*குணமாகும்",
+    flags=re.IGNORECASE,
+)
+
+# Common commercial pesticide/fungicide brand names that should not be prescribed unverified
+_BRAND_PATTERN = re.compile(
+    r"\b(?:Roundup|Bavistin|Ridomil|Coragen|Confidor|Amistar|Dithane|SAAF|Tata\s+Mida|Syngenta|Bayer|Indofil\s+M-45|Monocrotophos)\b",
+    flags=re.IGNORECASE,
+)
 
 
 def get_gemini_api_key() -> str:
@@ -44,32 +71,136 @@ def _extract_json_payload(raw_text: str) -> Dict[str, Any]:
     return json.loads(text)
 
 
+def sanitize_treatment_text(text: str, is_tamil: bool = False) -> Tuple[str, bool]:
+    """
+    Deterministic server-side safety filter for treatment/recommendation text.
+    Redacts unsupported chemical dosages (ml/L, g/L, ppm, % EC/WP), commercial
+    brand names, and guaranteed 100% cure claims. Does NOT invent replacement dosages
+    and preserves legitimate agricultural numbers (e.g., '6 hours sunlight').
+    """
+    if not text or not isinstance(text, str):
+        return "", False
+
+    flagged = False
+    cleaned = text
+    kvk_note = (
+        "(லேபிள் மற்றும் உள்ளூர் வேளாண் அதிகாரி / KVK ஆலோசனைப்படி மட்டும்)"
+        if is_tamil
+        else "(follow official product label and consult local agricultural officer / KVK)"
+    )
+
+    if _DOSAGE_PATTERN.search(cleaned):
+        flagged = True
+        cleaned = _DOSAGE_PATTERN.sub(
+            "[dosage removed — follow label / KVK]" if not is_tamil else "[அளவு நீக்கப்பட்டது — KVK / லேபிள் பார்க்கவும்]",
+            cleaned,
+        )
+
+    if _BRAND_PATTERN.search(cleaned):
+        flagged = True
+        cleaned = _BRAND_PATTERN.sub(
+            "[brand removed — ask KVK for approved option]" if not is_tamil else "[பிராண்ட் பெயர் நீக்கப்பட்டது — KVK-ஐ அணுகவும்]",
+            cleaned,
+        )
+
+    if _CURE_PROMISE_PATTERN.search(cleaned):
+        flagged = True
+        cleaned = _CURE_PROMISE_PATTERN.sub(
+            "may recover with proper care" if not is_tamil else "சரியான பராமரிப்பால் குணமடைய வாய்ப்புள்ளது",
+            cleaned,
+        )
+
+    if flagged and "kvk" not in cleaned.lower():
+        cleaned = f"{cleaned.strip()} {kvk_note}".strip()
+
+    return cleaned, flagged
+
+
+def _call_gemini_json_with_retry(
+    contents: Any,
+    api_key: str,
+    label: str = "vision",
+) -> Tuple[Dict[str, Any], str]:
+    """
+    Calls Gemini across CANDIDATE_MODELS with bounded retry, exponential backoff + jitter,
+    Retry-After support, timeout, and concurrency semaphore (reusing chat_service helpers).
+    Returns (parsed_json_dict, responding_model_name).
+    """
+    import google.generativeai as genai
+    from app.services.chat_service import (
+        GEMINI_REQUEST_TIMEOUT_SECONDS,
+        MAX_RETRY_ATTEMPTS,
+        _GEMINI_SEMAPHORE,
+        _classify_gemini_error,
+        _compute_backoff_delay,
+        _extract_retry_after,
+        _extract_status_code,
+    )
+
+    acquired = _GEMINI_SEMAPHORE.acquire(timeout=10.0)
+    if not acquired:
+        raise RuntimeError("AI service concurrency limit reached. Please retry shortly.")
+
+    try:
+        genai.configure(api_key=api_key)
+        last_exc: Optional[Exception] = None
+        last_model = ""
+
+        for model_name in CANDIDATE_MODELS:
+            last_model = model_name
+            model = genai.GenerativeModel(model_name)
+
+            for attempt in range(1, MAX_RETRY_ATTEMPTS + 1):
+                t0 = time.monotonic()
+                try:
+                    response = model.generate_content(
+                        contents,
+                        request_options={"timeout": GEMINI_REQUEST_TIMEOUT_SECONDS},
+                    )
+                    parsed = _extract_json_payload(getattr(response, "text", "") or "{}")
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    logger.info(
+                        f"Gemini {label} success model={model_name} attempt={attempt} "
+                        f"status=200 elapsed_ms={elapsed_ms}"
+                    )
+                    return parsed, model_name
+                except Exception as exc:
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    status_code = _extract_status_code(exc)
+                    category = _classify_gemini_error(exc)
+                    last_exc = exc
+                    logger.warning(
+                        f"Gemini {label} failure model={model_name} attempt={attempt}/{MAX_RETRY_ATTEMPTS} "
+                        f"status={status_code} category={category} error_type={type(exc).__name__} "
+                        f"elapsed_ms={elapsed_ms}"
+                    )
+                    if category == "permanent":
+                        raise RuntimeError("AI service configuration error.") from exc
+                    if category == "model_unavailable":
+                        break
+                    if attempt < MAX_RETRY_ATTEMPTS:
+                        retry_after = _extract_retry_after(exc) if status_code == 429 else None
+                        delay = _compute_backoff_delay(attempt - 1, retry_after=retry_after)
+                        time.sleep(delay)
+
+        logger.error(
+            f"All Gemini {label} models failed (last_model='{last_model}', "
+            f"error_type={type(last_exc).__name__ if last_exc else 'None'})"
+        )
+        raise last_exc if last_exc is not None else RuntimeError("All Gemini models failed.")
+    finally:
+        _GEMINI_SEMAPHORE.release()
+
+
 def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str, Any]:
     """
     Analyzes a plant leaf, fruit, or vegetable photograph using Gemini Vision.
-    Returns normalized dict including maintenance, recovery, and safe medicine guidance:
-      {
-        "status": "HEALTHY" | "SICK" | "NOT_A_PLANT",
-        "crop": str,
-        "disease": str | None,
-        "confidence": float (0-100),
-        "why": str,
-        "actions": List[str],
-        "maintenance": List[str],
-        "recovery": List[str],
-        "medicine_plan": List[Dict[str, str]],
-        "medicine_summary": str,
-        "expert_advice_needed": bool,
-        "voice_summary": str
-      }
+    Returns normalized dict including maintenance, recovery, safe medicine guidance,
+    accurate db_verified semantics, and server-side safety validation metadata.
     """
     api_key = get_gemini_api_key()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
-
-    import google.generativeai as genai
-
-    genai.configure(api_key=api_key)
 
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     if max(img.size) > 1024:
@@ -115,29 +246,16 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         "}"
     )
 
-    candidate_models = ["gemini-3.8-flash", "gemini-1.5-flash", "gemini-1.5-pro"]
-    parsed = None
-    last_exc = None
-    for model_name in candidate_models:
-        try:
-            model = genai.GenerativeModel(model_name)
-            response = model.generate_content([prompt, img])
-            parsed = _extract_json_payload(getattr(response, "text", "") or "{}")
-            break
-        except Exception as exc:
-            last_exc = exc
-            logger.warning(f"Gemini model '{model_name}' failed ({type(exc).__name__}): {exc}")
-
-    if parsed is None:
-        logger.error(f"All Gemini models failed; last error ({type(last_exc).__name__}): {last_exc}")
-        raise last_exc
+    parsed, model_used = _call_gemini_json_with_retry([prompt, img], api_key, label="vision")
 
     status_raw = str(parsed.get("status", "NOT_A_PLANT")).upper().strip()
     if status_raw not in ("HEALTHY", "SICK", "NOT_A_PLANT"):
+        logger.warning(f"Unexpected Gemini status '{status_raw}'; coercing to NOT_A_PLANT")
         status_raw = "NOT_A_PLANT"
 
+    raw_conf = parsed.get("confidence", None)
     try:
-        conf_val = float(parsed.get("confidence", 0))
+        conf_val = float(raw_conf) if raw_conf is not None else 0.0
     except (TypeError, ValueError):
         conf_val = 0.0
     conf_val = max(0.0, min(100.0, conf_val))
@@ -199,6 +317,9 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
             "db_source": None,
             "symptoms_from_db": None,
             "plant_profile": None,
+            "model_used": model_used,
+            "verified_fields": [],
+            "safety_flagged": False,
         }
 
     crop = str(parsed.get("crop") or "Unknown").strip()
@@ -214,9 +335,10 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
     recovery = _clean_list(parsed.get("recovery"), limit=4)
 
     db_verified = False
-    db_source = None
+    db_source: Optional[str] = None
     symptoms_from_db: Optional[List[str]] = None
     plant_profile: Optional[Dict[str, Any]] = None
+    verified_fields: List[str] = []
 
     from app.services.supabase_service import (
         compact_rag_json,
@@ -238,6 +360,7 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
             "family": resolved_plant.get("family"),
             "category": resolved_plant.get("category"),
         }
+        verified_fields.append("plant_profile")
 
     if status_raw == "HEALTHY":
         recovery = []
@@ -249,12 +372,10 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         )
         expert_advice_needed = False
 
-        merged: List[str] = list(maintenance)
+        db_tips: List[str] = []
         if resolved_plant_id:
             profile_data = lookup_plant_profile(resolved_plant_id)
             if profile_data:
-                db_verified = True
-                db_source = str(profile_data.get("source") or resolved_plant.get("source") or "").strip() or None
                 g = profile_data.get("growing") or {}
                 s = profile_data.get("soil") or {}
                 ir = profile_data.get("irrigation") or {}
@@ -266,21 +387,29 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
                     nu.get("organic_inputs"),
                 ):
                     tip = str(raw_tip or "").strip()
-                    if tip and tip not in merged:
-                        merged.append(tip)
+                    if tip and tip not in db_tips:
+                        db_tips.append(tip)
+                if db_tips:
+                    db_source = str(profile_data.get("source") or resolved_plant.get("source") or "").strip() or None
 
         healthy_row = lookup_healthy_care(crop)
         if healthy_row:
-            db_verified = True
-            if not db_source:
-                db_source = str(healthy_row.get("source") or "").strip() or None
             db_prev = normalize_text_list(healthy_row.get("prevention")) or []
             db_treat = normalize_text_list(healthy_row.get("treatment")) or []
             for tip in [*db_prev, *db_treat]:
+                if tip and tip not in db_tips:
+                    db_tips.append(tip)
+            if db_tips and not db_source:
+                db_source = str(healthy_row.get("source") or "").strip() or None
+
+        # Only mark db_verified=True when actual DB tips were retrieved and used
+        if db_tips:
+            db_verified = True
+            verified_fields.append("maintenance")
+            merged: List[str] = list(db_tips)
+            for tip in maintenance:
                 if tip and tip not in merged:
                     merged.append(tip)
-
-        if merged:
             maintenance = merged[:4]
     else:
         medicine_plan = _clean_medicine_plan(parsed.get("medicine_plan"))
@@ -296,9 +425,11 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
             disease_row = lookup_disease(crop, disease)
 
         if disease_row:
-            db_verified = True
-            db_source = str(disease_row.get("source") or "").strip() or None
+            row_source = str(disease_row.get("source") or "").strip() or None
             symptoms_from_db = normalize_text_list(disease_row.get("symptoms"))
+            if symptoms_from_db:
+                verified_fields.append("symptoms_from_db")
+
             rag_context = compact_rag_json(disease_row, max_chars=1500)
             rag_prompt = (
                 "Use ONLY this verified database info (do not invent treatments or dosages).\n"
@@ -309,36 +440,60 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
                 "include KVK/agri officer safety note; never promise 100% cure.\n"
                 f"DB info: {rag_context}"
             )
-            rag_parsed = None
-            for model_name in candidate_models:
-                try:
-                    rag_model = genai.GenerativeModel(model_name)
-                    rag_resp = rag_model.generate_content(rag_prompt)
-                    rag_parsed = _extract_json_payload(getattr(rag_resp, "text", "") or "{}")
-                    break
-                except Exception as rag_exc:
-                    logger.warning(f"Gemini RAG enrichment failed on '{model_name}' ({type(rag_exc).__name__}): {rag_exc}")
+            rag_parsed: Optional[Dict[str, Any]] = None
+            try:
+                rag_parsed, rag_model = _call_gemini_json_with_retry(rag_prompt, api_key, label="rag")
+                if rag_model:
+                    model_used = rag_model
+            except Exception as rag_exc:
+                logger.warning(
+                    f"Gemini RAG enrichment failed ({type(rag_exc).__name__}); "
+                    "falling back to unverified Gemini Vision text with db_verified=False"
+                )
+
             if isinstance(rag_parsed, dict):
-                why = str(rag_parsed.get("why") or why).strip()
+                any_grounded = False
+                rag_why = str(rag_parsed.get("why") or "").strip()
+                if rag_why:
+                    why = rag_why
+                    verified_fields.append("why")
+                    any_grounded = True
                 rag_actions = _clean_list(rag_parsed.get("actions"), limit=3)
                 if rag_actions:
                     actions = rag_actions
+                    verified_fields.append("actions")
+                    any_grounded = True
                 rag_recovery = _clean_list(rag_parsed.get("recovery"), limit=4)
                 if rag_recovery:
                     recovery = rag_recovery
+                    verified_fields.append("recovery")
+                    any_grounded = True
                 rag_maintenance = _clean_list(rag_parsed.get("maintenance"), limit=4)
                 if rag_maintenance:
                     maintenance = rag_maintenance
+                    verified_fields.append("maintenance")
+                    any_grounded = True
                 rag_med = _clean_medicine_plan(rag_parsed.get("medicine_plan"))
                 if rag_med:
                     medicine_plan = rag_med
+                    verified_fields.append("medicine_plan")
                     expert_advice_needed = bool(rag_parsed.get("expert_advice_needed", expert_advice_needed))
+                    any_grounded = True
                 rag_med_sum = str(rag_parsed.get("medicine_summary") or "").strip()
                 if rag_med_sum:
                     medicine_summary = rag_med_sum
+                    any_grounded = True
                 rag_voice = str(rag_parsed.get("voice_summary") or "").strip()
                 if rag_voice:
                     parsed["voice_summary"] = rag_voice
+
+                # Only mark db_verified=True if RAG enrichment genuinely grounded at least one field
+                if any_grounded:
+                    db_verified = True
+                    db_source = row_source
+            else:
+                db_verified = False
+                db_source = None
 
         if not medicine_summary:
             if medicine_plan:
@@ -368,6 +523,37 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
                 else f"Your {crop} shows {label}. {why} {top_step} {medicine_summary}".strip()
             )
 
+    # BUG-8: Deterministic server-side treatment safety sanitization
+    safety_flagged = False
+
+    def _sanitize_str(val: str) -> str:
+        nonlocal safety_flagged
+        cleaned, flagged = sanitize_treatment_text(val, is_tamil=is_tamil)
+        if flagged:
+            safety_flagged = True
+        return cleaned
+
+    why = _sanitize_str(why)
+    actions = [_sanitize_str(s) for s in actions]
+    maintenance = [_sanitize_str(s) for s in maintenance]
+    recovery = [_sanitize_str(s) for s in recovery]
+    medicine_summary = _sanitize_str(medicine_summary)
+    voice_summary = _sanitize_str(voice_summary)
+    sanitized_plan: List[Dict[str, str]] = []
+    for item in medicine_plan:
+        sanitized_plan.append({
+            "type": item["type"],
+            "name": _sanitize_str(item["name"]),
+            "purpose": _sanitize_str(item["purpose"]),
+            "how_to_use": _sanitize_str(item["how_to_use"]),
+            "safety_note": _sanitize_str(item["safety_note"]) or default_safety,
+        })
+    medicine_plan = sanitized_plan
+
+    if safety_flagged:
+        expert_advice_needed = True
+        db_verified = False
+
     return {
         "status": status_raw,
         "crop": crop,
@@ -382,7 +568,10 @@ def diagnose_leaf_or_fruit(image_bytes: bytes, language: str = "en") -> Dict[str
         "expert_advice_needed": expert_advice_needed,
         "voice_summary": voice_summary,
         "db_verified": db_verified,
-        "db_source": db_source,
+        "db_source": db_source if db_verified else None,
         "symptoms_from_db": symptoms_from_db,
         "plant_profile": plant_profile,
+        "model_used": model_used,
+        "verified_fields": verified_fields,
+        "safety_flagged": safety_flagged,
     }
